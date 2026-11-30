@@ -1258,10 +1258,17 @@ class NasdaqTimestralStrategy(Strategy):
                 day_open = extract_regular_market_open(df_sym)
                 intraday_pct = ((curr_price - day_open) / day_open) * 100 if day_open > 0 else 0.0
 
-                # Spunto 3: Anti-Exhaustion Guard (Filtro Rubber-Band / Rimbalzo Tecnico Eccessivo)
+                daily_sma20 = self.daily_sma20.get(symbol)
+                rs_val = self.rs_scores.get(symbol, 0.0)
+
+                # Spunto 3: Anti-Exhaustion Guard (Filtro Rubber-Band con Elasticità sui Breakout)
                 atr = compute_atr(df_sym, period=14)
                 extension_in_atr = abs(curr_price - day_open) / atr if atr > 0 else 0.0
-                max_extension_limit = self.parameters.get("anti_exhaustion_atr_limit", 3.2)
+                max_extension_limit = self.parameters.get("anti_exhaustion_atr_limit", 4.8)
+                # Breakout Elasticity: se il titolo è un leader con forza relativa eccezionale (RS >= +4.0%) e sopra open, concedi fino a 5.8x ATR
+                if rs_val >= 4.0 and curr_price > day_open:
+                    max_extension_limit = max(max_extension_limit, 5.8)
+
                 if extension_in_atr > max_extension_limit:
                     logger.info(f"[*] ANTI-EXHAUSTION GUARD: Bloccato ingresso su {symbol} (Estensione da Open: {extension_in_atr:.1f}x ATR > {max_extension_limit:.1f}x, {intraday_pct:+.2f}%). Rischio rimbalzo tecnico / squeeze. Salto trade.")
                     continue
@@ -1281,8 +1288,6 @@ class NasdaqTimestralStrategy(Strategy):
                     trade_side = "long"
                 elif t_res["is_bearish"]:
                     trade_side = "short"
-
-                daily_sma20 = self.daily_sma20.get(symbol)
                 rs_val = self.rs_scores.get(symbol, 0.0)
 
                 # -----------------------------------------------------------------
@@ -1365,12 +1370,25 @@ class NasdaqTimestralStrategy(Strategy):
                         logger.info(f"[*] Macro Regime {regime}: bloccata vendita SHORT per {symbol} (QQQ {macro.get('qqq_intraday_pct', 0):+.2f}%, RS: {rs_val:+.2f}%). Salto trade.")
                         continue
 
-                # Miglioramento B: Trend Alignment con SMA-20 Daily (Anti-Coltello Cadente)
+                # Miglioramento B: Trend Alignment con SMA-20 Daily & Rebound Momentum Convalidato
                 if daily_sma20:
                     if trade_side == "long" and curr_price < daily_sma20:
                         dist_sma_pct = ((curr_price - daily_sma20) / daily_sma20) * 100
-                        logger.info(f"[*] TREND ALIGNMENT: Bloccato LONG su {symbol} (${curr_price:.2f} < SMA20 Daily ${daily_sma20:.2f}, {dist_sma_pct:+.2f}%). Evitato coltello che cade!")
-                        continue
+                        # Verifica se è un rimbalzo intraday convalidato su base oraria (Rebound Momentum)
+                        closes_s = df_sym["close"].tolist()
+                        ema20_h = float(pd.Series(closes_s).ewm(span=20, adjust=False).mean().iloc[-1]) if len(closes_s) >= 20 else curr_price
+                        is_hourly_rebound = (
+                            curr_price > ema20_h 
+                            and intraday_pct > 0.30 
+                            and t_res.get("expected_return_pct", 0.0) >= 0.70 
+                            and t_res.get("path_consistent_long", True)
+                            and regime != "RISK_OFF_BEARISH"
+                        )
+                        if is_hourly_rebound:
+                            logger.info(f"[+] REBOUND LONG CONFERMATO per {symbol}: prezzo ${curr_price:.2f} < SMA20 Daily ${daily_sma20:.2f} ({dist_sma_pct:+.2f}%), ma sopra EMA20 oraria (${ema20_h:.2f}) con previsto Timestral {t_res.get('expected_return_pct', 0.0):+.2f}% e intraday {intraday_pct:+.2f}%. Operazione autorizzata!")
+                        else:
+                            logger.info(f"[*] TREND ALIGNMENT: Bloccato LONG su {symbol} (${curr_price:.2f} < SMA20 Daily ${daily_sma20:.2f}, {dist_sma_pct:+.2f}%). Evitato coltello che cade!")
+                            continue
                     if trade_side == "short" and curr_price > daily_sma20:
                         # Se il titolo è sopra la SMA20 Daily, short ammesso SOLO se è un Outlier con RS <= -3.0% o breakdown intraday in Bearish Regime
                         is_bearish_breakdown = (regime == "RISK_OFF_BEARISH" and intraday_pct <= -1.5)

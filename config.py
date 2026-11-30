@@ -41,7 +41,7 @@ RISK_CONFIG = {
     "EOD_NO_NEW_POSITIONS_EST": "15:45",     # Nessuna nuova operazione aperta dopo le 15:45 EST (21:45 CET)
     "PROFIT_REENTRY_COOLDOWN_MIN": 15,       # Minuti di attesa prima di rientrare sullo stesso titolo dopo uscita in profitto/break-even (anti-flicker)
     "CRYPTO_SIZE_MULTIPLIER": 0.70,          # Riduzione prudenziale del 30% sulla size dei titoli crypto-fintech (MSTR, COIN, HOOD) ad altissimo beta
-    "ANTI_EXHAUSTION_ATR_LIMIT": 3.2,        # Non inseguire ingressi se il prezzo dista più di 3.2x ATR orari dall'apertura (filtro anti-molla tesa / squeeze)
+    "ANTI_EXHAUSTION_ATR_LIMIT": 4.8,        # Limite max estensione da open (4.8x ATR, estendibile a 5.8x per breakout con RS >= +4.0%)
     "MARKET_OPEN_CALM_BUFFER_MIN": 10,       # Minuti di attesa dall'apertura di Wall Street (9:30-9:40 EST / 15:30-15:40 CET) prima di aprire nuovi trade (filtro anti-whipsaw di campana)
     "ACCELERATED_TENAGLIA_R_MULT": 2.0,      # Moltiplicatore R di profitto oltre il quale scatta la Tenaglia Accelerata (stringe il trailing stop per blindare l'85% del picco)
     "TIMESTRAL_LOOKBACK_DAYS": 28,           # Lookback storico candele orarie (28 giorni = 1 mese di borsa per contesto strutturale)
