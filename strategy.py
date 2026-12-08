@@ -93,6 +93,7 @@ class NasdaqTimestralStrategy(Strategy):
         "short_max_qqq_intraday_pct": RISK_CONFIG.get("SHORT_MAX_QQQ_INTRADAY_PCT", 0.10), # Max intraday QQQ (+0.10%) per autorizzare short
         "short_min_stock_intraday_pct": RISK_CONFIG.get("SHORT_MIN_STOCK_INTRADAY_PCT", -0.50), # Min ribasso intraday (-0.50%) per shortare un titolo
         "long_only_symbols": RISK_CONFIG.get("LONG_ONLY_SYMBOLS", ["TSLA"]),               # Titoli vincolati esclusivamente a posizioni LONG (No Short)
+        "max_stop_loss_pct": RISK_CONFIG.get("MAX_STOP_LOSS_PCT", 8.5),                    # Tetto massimo distanza stop loss (8.5%)
     }
 
     def initialize(self):
@@ -1301,6 +1302,20 @@ class NasdaqTimestralStrategy(Strategy):
                         trade_side = "short"
                         trigger_reason = "OUTLIER_BREAKDOWN_MOMENTUM"
                         logger.info(f"[+] OUTLIER BREAKDOWN SHORT autorizzato per {symbol}! (Intraday: {intraday_pct:+.2f}%, RS: {rs_val:+.2f}%).")
+                elif trade_side != "long" and regime != "RISK_OFF_BEARISH" and intraday_pct >= 2.5 and rs_val >= 2.0:
+                    ema20_h = float(pd.Series(closes).ewm(span=20, adjust=False).mean().iloc[-1]) if len(closes) >= 20 else curr_price
+                    above_daily = (curr_price > daily_sma20) if daily_sma20 else True
+                    if (
+                        above_daily
+                        and curr_price > ema20_h
+                        and not t_res.get("is_bearish", False)
+                        and not t_res.get("is_falling_knife", False)
+                        and t_res.get("expected_return_pct", 0.0) >= -0.20
+                        and t_res.get("path_consistent_long", True)
+                    ):
+                        trade_side = "long"
+                        trigger_reason = "OUTLIER_BREAKOUT_MOMENTUM"
+                        logger.info(f"[+] OUTLIER BREAKOUT LONG autorizzato per {symbol}! (Intraday: {intraday_pct:+.2f}%, RS: {rs_val:+.2f}%, Timestral: {t_res.get('expected_return_pct', 0.0):+.2f}%).")
 
                 if not trade_side:
                     # Logging diagnostico se scartato dai filtri qualitativi di traiettoria o skewness
@@ -1446,13 +1461,14 @@ class NasdaqTimestralStrategy(Strategy):
                     risk_pct = self.parameters["short_risk_pct"]
                     cap_pct = self.parameters["short_max_cap"]
 
-                # Controllo coerenza dello stop (distanza minima basata su meta_p, massima 6.0%)
+                # Controllo coerenza dello stop (distanza minima basata su meta_p, massima configurabile es. 8.5%)
                 stop_dist_pct = (risk_distance / curr_price) * 100
+                max_stop_pct = self.parameters.get("max_stop_loss_pct", 8.5)
                 if stop_dist_pct < (meta_p.get("min_stop_pct", 1.8) * 0.8):
                     logger.info(f"[*] Stop Loss per {symbol} ({trade_side.upper()}) troppo compresso ({stop_dist_pct:.2f}%). Salto trade.")
                     continue
-                if stop_dist_pct > 6.0:
-                    logger.info(f"[*] Volatilità eccessiva per {symbol} ({trade_side.upper()}): Stop richiesto {stop_dist_pct:.2f}% > 6.0%. Salto trade.")
+                if stop_dist_pct > max_stop_pct:
+                    logger.info(f"[*] Volatilità eccessiva per {symbol} ({trade_side.upper()}): Stop richiesto {stop_dist_pct:.2f}% > {max_stop_pct:.1f}%. Salto trade.")
                     continue
 
                 # Controllo Correlazione con Posizioni Aperte (Marginal Risk Sizing)

@@ -9,7 +9,7 @@ from typing import Dict, List, Any, Optional
 
 import finnhub
 from google import genai
-from config import FINNHUB_API_KEY, GEMINI_API_KEY
+from config import FINNHUB_API_KEY, GEMINI_API_KEY, RISK_CONFIG
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("NewsGuardian")
@@ -214,17 +214,20 @@ Rispondi ESCLUSIVAMENTE con un JSON valido con questa struttura esatta:
         emergency_exit = analysis.get("emergency_exit", False)
         reason = analysis.get("reason", "")
 
-        # Se andiamo Long: non vogliamo sentiment negativo
+        # Se andiamo Long: non vogliamo sentiment nettamente negativo
         # Se andiamo Short: non vogliamo sentiment fortemente positivo (es. buyout, upgrade massivo)
+        short_max_sent = RISK_CONFIG.get("NEWS_VETO_SHORT_MAX_SENTIMENT", 0.55)
+        long_min_sent = RISK_CONFIG.get("NEWS_VETO_LONG_MIN_SENTIMENT", -0.50)
+
         if side.lower() == "short":
-            is_safe = (sentiment <= 0.30)
+            is_safe = (sentiment <= short_max_sent)
         else:
-            is_safe = (sentiment >= -0.25) and not emergency_exit
+            is_safe = (sentiment >= long_min_sent) and not emergency_exit
 
         res = {
             "symbol": symbol,
             "safe_to_enter": is_safe,
-            "emergency_exit_required": emergency_exit if side.lower() == "long" else (sentiment > 0.60),
+            "emergency_exit_required": emergency_exit if side.lower() == "long" else (sentiment > 0.65),
             "sentiment_score": sentiment,
             "veto_active": not is_safe,
             "reason": f"Gemini [{sentiment:+.2f}]: {reason}"
