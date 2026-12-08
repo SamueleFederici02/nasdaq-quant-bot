@@ -1,6 +1,6 @@
 # AlphaStream: Autonomous Quantitative Trading Engine
 
-AlphaStream is an autonomous, production-grade algorithmic trading system tailored for high-liquidity US equities (Nasdaq-100 constituents). Built on top of **LumiBot** and powered by **Mistral's Timestral Foundation Model**, the system pairs multi-quantile probabilistic forecasting with multi-layered statistical risk management and dynamic trade lifecycle control.
+AlphaStream is an autonomous, production-grade algorithmic trading system tailored for **27 high-liquidity US equities** (Nasdaq-100 constituents & sector leaders). Built on top of **LumiBot**, it combines a **two-stage Machine Learning pipeline** — **Mistral's `Timestral-209M` Foundation Model** for probabilistic trajectory forecasting and a **LightGBM Meta-Judge** for meta-labeling & dynamic confidence sizing — with multi-layered statistical risk management, anti-short-squeeze circuit breakers, and dynamic trade lifecycle control.
 
 ---
 
@@ -40,13 +40,14 @@ During the Friday, Nov 20, 2026 trading session, AlphaStream generated **+$1,100
 
 ## Key Highlights
 
-- **Foundation AI Forecasting**: Leverages `Timestral-209M` for 21-quantile probabilistic time-series trajectory estimation on hourly bars.
-- **Path Consistency Filter**: Validates early forecast trajectories ($t+1, t+2, t+3$) to prevent adverse dip/spike stop-outs before recovery.
-- **Asymmetric Skewness Guard**: Calculates Downside-to-Upside quantile tail dispersion ($D/U$) to eliminate fat-tail risk entries.
-- **Dynamic Structural Stops**: Adaptive volatility cushions ($ATR$ + quantile boundary $q_{05}/q_{95}$) with active server-side emergency stops.
+- **Two-Stage ML Engine (`Timestral-209M` + `LightGBM Meta-Judge`)**: Pairs 21-quantile probabilistic forecasting with a gradient-boosted meta-model trained on 30,897 simulated trades (24 months) to filter out low-probability setups (`P(win) < 54%`) and scale position sizing (`0.75x` to `1.20x`).
+- **V-Shape Recovery Circuit Breaker & Short Vetoes**: Immediately revokes bearish macro regimes and market-covers open short positions if `QQQ` bounces `>= +0.90%` from intraday lows; enforces strict intraday short vetoes (no shorting when `QQQ > +0.10%`, no shorting green stocks or near session highs, no same-day revenge shorts, and `TSLA` Long-Only).
+- **Outlier Momentum & Breakout Elasticity**: Captures isolated high-momentum leaders (`Outlier Breakout` / `Breakdown`) with adaptive `ANTI-EXHAUSTION` limits (`4.8x ATR`, extending to `5.8x ATR` on `RS >= +4.0%` breakouts) and hourly `EMA20` rebound validation.
+- **Path Consistency & Skewness Guards**: Validates early forecast trajectories ($t+1, t+2, t+3$) and Downside-to-Upside tail dispersion ($D/U$) to eliminate trap entries.
+- **Dynamic Structural Stops**: Adaptive volatility cushions ($ATR$ + quantile boundary $q_{05}/q_{95}$) up to `8.5%` max stop cap (with constant fixed-dollar risk sizing) and server-side catastrophic emergency stops.
 - **Tenaglia Accelerated Profit Lock**: Ratchet mechanics lock up to 85% of peak gains once a trade exceeds $+2R$ favorable excursion.
 - **Flat-Overnight EOD Sweep**: Automatically liquidates speculative positions at 15:50 EST (21:50 CET), eliminating overnight gap exposure.
-- **Multi-Factor Risk Engine**: Sector cluster caps, cross-asset correlation penalties, contextual bandit parameter tuning, and Finnhub/Gemini earnings shields.
+- **Multi-Factor Risk Engine**: Curated 27-ticker watchlist, sector cluster caps, cross-asset correlation penalties, contextual bandit parameter tuning, and Finnhub/Gemini earnings & news shields (`-0.50` / `+0.55` thresholds).
 
 ---
 
@@ -58,6 +59,27 @@ Rather than relying on noisy single-point predictions, AlphaStream evaluates the
 
 - **Statistical Boundaries**: $q_{05}$ serves as the floor stop for Long entries, while $q_{95}$ bounds Short positions.
 - **Trajectory Validation**: Before opening any position, the engine verifies that the immediate steps do not violate risk buffers before reaching target median $q_{50}$.
+
+---
+
+## Two-Stage ML: LightGBM Meta-Judge & Walk-Forward Validation
+
+While `Timestral-209M` excels at univariate price-series forecasting, it does not observe cross-asset context (`QQQ` intraday direction, relative strength `RS`, time of day, or distance from `SMA20`/`EMA20`). To bridge this gap, AlphaStream runs a **Meta-Labeling** model (`meta_judge.py`) trained on **30,897 historical trade simulations** across 24 months (`2024-12` to `2026-12`) with strict zero-look-ahead alignment and identical ratchet/Tenaglia/EOD exit mechanics.
+
+### Blind Out-of-Sample Performance (Last 6 Months Unseen: `2026-06` $\rightarrow$ `2026-12`)
+
+| Confidence Filter | Trades Selected | Win Rate | Avg Win | Avg Loss | Profit Factor | Mean PnL / Trade |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline (Unfiltered)** | 8,775 | 53.5% | +0.793% | -0.955% | **0.95** | -0.020% |
+| `LightGBM P(win) >= 0.55` | 1,869 | **64.0%** | +1.060% | -1.458% | **1.29** | +0.153% |
+| `LightGBM P(win) >= 0.57` | 803 | **68.2%** | **+1.145%** | -1.635% | **1.51** | **+0.262%** |
+| `LightGBM P(win) >= 0.60` | 332 | **71.4%** | **+1.282%** | -1.405% | **2.28** | **+0.513%** |
+
+### Dynamic Confidence Sizing in Production
+- `P(win) < 54.0%`: **Rejected** (`0.00x` — noise & low-probability trades filtered out).
+- `54.0% – 56.9%`: **Cautious** (`0.75x` risk allocation).
+- `57.0% – 59.9%`: **Standard** (`1.00x` risk allocation).
+- `P(win) >= 60.0%`: **High Conviction** (`1.20x` risk allocation, capped by portfolio & VaR limits).
 
 ---
 
@@ -82,21 +104,23 @@ sequenceDiagram
     autonumber
     participant Scanner as Market Scanner
     participant AI as Timestral Engine
-    participant Risk as Risk & Portfolio Filter
+    participant Risk as Risk & V-Recovery Filter
+    participant Judge as LightGBM Meta-Judge
     participant Broker as Alpaca Execution
     participant Trailing as Ratchet / Tenaglia
 
     Scanner->>AI: Fetch 28-day hourly history
     AI->>AI: Compute q05, q50, q95 quantiles
-    AI->>AI: Check Path Consistency (Anti-Dip) & Asymmetric Skew (D/U)
-    AI-->>Risk: Send trade direction & dynamic stops
-    Risk->>Risk: Check QQQ Macro Regime & 20-day SMA alignment
-    Risk->>Risk: Check Sector Cluster & Cross-Asset Correlation
-    Risk->>Risk: Apply Contextual Bandit sizing & Volatility cushion
-    Risk->>Broker: Submit limit/market entry + catastrophic server stop
+    AI->>AI: Check Path Consistency & Asymmetric Skew (D/U)
+    AI-->>Risk: Send candidate direction & dynamic stops
+    Risk->>Risk: Check QQQ Macro Regime, V-Recovery & Short Vetoes
+    Risk->>Risk: Check 20-day SMA, Sector Cluster & Gemini News
+    Risk-->>Judge: Pass 29 contextual & AI features
+    Judge->>Judge: Predict P(win) & Confidence Tier (<1ms)
+    Judge->>Broker: Submit entry (0.75x-1.20x size) + server stop
     Broker-->>Trailing: Register active position
-    loop Every 5 Minutes
-        Trailing->>Trailing: Evaluate peak profit (> 2R activates Accelerated Tenaglia)
+    loop Every Cycle
+        Trailing->>Trailing: Check V-Recovery Flush & >2R Tenaglia (85% lock)
         Trailing->>Broker: Tighten dynamic stop (ratchet forward only)
     end
     Trailing->>Broker: 15:50 EST EOD Sweep -> Close all positions flat
@@ -105,13 +129,14 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     A[Alpaca Market Data API] --> B[28-Day Hourly Context Window]
-    B --> C[Timestral-209M Inference]
+    B --> C[Timestral-209M Inference + Outlier Momentum]
     C --> D[Path Consistency & Asymmetric Skew Verification]
-    D --> E[Macro Regime & 20-Day Daily SMA Filter]
-    E --> F[Sector Cluster & Cross-Correlation Sizing]
-    F --> G[Order Submission via Alpaca API]
-    G --> H[5-Min Ratchet & Accelerated Tenaglia Lock]
-    H --> I[15:50 EST Flat-Overnight Cash Sweep]
+    D --> E[QQQ Regime, V-Recovery Breaker & Short Vetoes]
+    E --> F[SMA20/EMA20, Cluster Caps & Gemini News Shield]
+    F --> G[LightGBM Meta-Judge P-Win & Confidence Sizing]
+    G --> H[Order Submission via Alpaca API]
+    H --> I[Ratchet & Accelerated Tenaglia Lock]
+    I --> J[15:50 EST Flat-Overnight Cash Sweep]
 ```
 
 ---
@@ -121,11 +146,13 @@ flowchart TD
 | Module | Primary Responsibility |
 | :--- | :--- |
 | `timestral_engine.py` | Runs CPU-optimized quantile forecasting with `Timestral-209M`. Extracts median expectations, structural stops, and tail risk asymmetries. |
-| `strategy.py` | Orchestrates order flow, macro regime detection, sector limits, correlation-based size adjustments, and dynamic profit locking. |
-| `config.py` | Centralized repository of risk constants, sector clusters, watchlist constituents, and operational schedules. |
-| `news_guardian.py` | Pre-trade news vetting and earnings blackout enforcement using Finnhub calendars and Google Gemini Flash. |
+| `meta_judge.py` | Loads the `LightGBM` meta-labeling model (`data/meta_model_lgbm.pkl`) to evaluate trade win probability `P(win)` and apply dynamic confidence sizing (`0.75x–1.20x`). |
+| `strategy.py` | Orchestrates order flow, macro regime & V-Shape Recovery circuit breaker, short vetoes, sector limits, correlation adjustments, and dynamic profit locking. |
+| `config.py` | Centralized repository of risk constants, 27-ticker curated watchlist (`TSLA` Long-Only), sector clusters, and operational schedules. |
+| `news_guardian.py` | Pre-trade news vetting and earnings blackout enforcement using Finnhub calendars and Google Gemini Flash-Lite. |
 | `adaptive_learner.py` | Contextual multi-armed bandit tuning parameters such as stop distances, break-even thresholds, and ticker weights based on real trade feedback. |
 | `notifier.py` | Sends structured HTML telemetry and trade alerts to Telegram via webhook integration. |
+| `research/` | Offline ML research pipeline: `collect_historical_data.py` (24-month Alpaca bars), `build_meta_dataset.py` (batch Timestral + trade simulator), and `train_meta_model.py` (walk-forward LightGBM). |
 
 ---
 
