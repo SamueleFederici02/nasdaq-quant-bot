@@ -10,9 +10,11 @@ requests
 # IA & NLP (Google Gemini)
 google-genai
 
-# Analisi Dati
+# Analisi Dati & Machine Learning
 pandas
 numpy
+lightgbm
+scikit-learn
 
 # Ambiente & Configurazione
 python-dotenv

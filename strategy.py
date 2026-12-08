@@ -19,6 +19,7 @@ from timestral_engine import TimestralEngine
 from news_guardian import NewsGuardian
 from notifier import send_notification
 from adaptive_learner import AdaptiveLearner, compute_infinite_profit_lock
+from meta_judge import MetaJudge
 
 logger = logging.getLogger("NasdaqTimestralStrategy")
 
@@ -94,6 +95,9 @@ class NasdaqTimestralStrategy(Strategy):
         "short_min_stock_intraday_pct": RISK_CONFIG.get("SHORT_MIN_STOCK_INTRADAY_PCT", -0.50), # Min ribasso intraday (-0.50%) per shortare un titolo
         "long_only_symbols": RISK_CONFIG.get("LONG_ONLY_SYMBOLS", ["TSLA"]),               # Titoli vincolati esclusivamente a posizioni LONG (No Short)
         "max_stop_loss_pct": RISK_CONFIG.get("MAX_STOP_LOSS_PCT", 8.5),                    # Tetto massimo distanza stop loss (8.5%)
+        "meta_judge_enabled": RISK_CONFIG.get("META_JUDGE_ENABLED", True),                 # Giudice Finale LightGBM (Meta-Labeling)
+        "meta_judge_min_prob": RISK_CONFIG.get("META_JUDGE_MIN_PROB", 0.54),               # Soglia minima P(win) per entrare
+        "meta_judge_high_prob": RISK_CONFIG.get("META_JUDGE_HIGH_PROB", 0.60),             # Soglia alta confidenza per boost 1.20x
     }
 
     def initialize(self):
@@ -106,6 +110,9 @@ class NasdaqTimestralStrategy(Strategy):
         
         # 2. Carica lo scudo news (Calendario Trimestrali + Gemini Flash-Lite)
         self.news_guardian = NewsGuardian()
+
+        # 2-bis. Carica il Giudice Finale LightGBM (Meta-Labeling)
+        self.meta_judge = MetaJudge()
         
         # 3. Client Alpaca per recupero candele storiche
         self.alpaca_data = StockHistoricalDataClient(
@@ -1471,6 +1478,62 @@ class NasdaqTimestralStrategy(Strategy):
                     logger.info(f"[*] Volatilità eccessiva per {symbol} ({trade_side.upper()}): Stop richiesto {stop_dist_pct:.2f}% > {max_stop_pct:.1f}%. Salto trade.")
                     continue
 
+                # D-bis. Giudice Finale LightGBM (Meta-Labeling + Dynamic Confidence Sizing)
+                meta_mult = 1.0
+                mj_prob = 0.57
+                mj_tier = "DISABLED"
+                if self.parameters.get("meta_judge_enabled", True):
+                    try:
+                        from zoneinfo import ZoneInfo
+                        ny_dt = datetime.now(ZoneInfo("America/New_York"))
+                    except Exception:
+                        from datetime import timezone
+                        ny_dt = datetime.now(timezone.utc) - timedelta(hours=5)
+
+                    ema20_h_val = float(pd.Series(closes).ewm(span=20, adjust=False).mean().iloc[-1]) if len(closes) >= 20 else curr_price
+                    dist_ema20_h_pct = ((curr_price - ema20_h_val) / ema20_h_val) * 100.0 if ema20_h_val > 0 else 0.0
+                    dist_sma20_pct = ((curr_price - daily_sma20) / daily_sma20) * 100.0 if daily_sma20 and daily_sma20 > 0 else 0.0
+                    atr_pct = (atr / curr_price) * 100.0 if curr_price > 0 else 1.8
+                    d_high_val = float(df_sym["high"].iloc[-min(7, len(df_sym)):].max())
+                    d_low_val = float(df_sym["low"].iloc[-min(7, len(df_sym)):].min())
+                    dist_day_high_pct = ((d_high_val - curr_price) / d_high_val) * 100.0 if d_high_val > 0 else 0.0
+                    dist_day_low_pct = ((curr_price - d_low_val) / d_low_val) * 100.0 if d_low_val > 0 else 0.0
+
+                    mj_res = self.meta_judge.evaluate(
+                        side=trade_side,
+                        cluster=cand_cluster,
+                        hour_ny=ny_dt.hour,
+                        day_of_week=ny_dt.weekday(),
+                        intraday_pct=intraday_pct,
+                        dist_sma20_pct=dist_sma20_pct,
+                        dist_ema20_h_pct=dist_ema20_h_pct,
+                        atr_pct=atr_pct,
+                        extension_in_atr=extension_in_atr,
+                        dist_day_high_pct=dist_day_high_pct,
+                        dist_day_low_pct=dist_day_low_pct,
+                        rs_5d=rs_val,
+                        quality_rs=self.quality_rs_scores.get(symbol, 0.0),
+                        qqq_intraday_pct=macro.get("qqq_intraday_pct", 0.0),
+                        qqq_dist_ema20_pct=macro.get("qqq_dist_ema_pct", 0.0),
+                        qqq_bounce_pct=macro.get("bounce_from_low_pct", 0.0),
+                        tim_exp_ret_pct=t_res.get("expected_return_pct", 0.0),
+                        tim_skew_ratio=t_res.get("skewness_ratio", 1.0),
+                        tim_early_drop_pct=t_res.get("early_drop_pct", 0.0),
+                        tim_early_spike_pct=t_res.get("early_spike_pct", 0.0),
+                        tim_path_long=int(t_res.get("path_consistent_long", True)),
+                        tim_path_short=int(t_res.get("path_consistent_short", True)),
+                        stop_dist_pct=stop_dist_pct,
+                        min_prob=self.parameters.get("meta_judge_min_prob", 0.54),
+                        high_prob=self.parameters.get("meta_judge_high_prob", 0.60),
+                    )
+                    mj_prob = mj_res["prob"]
+                    mj_tier = mj_res["tier"]
+                    meta_mult = mj_res["size_multiplier"]
+                    if not mj_res["approved"]:
+                        logger.info(f"[*] [META-JUDGE] Scartato {symbol} ({trade_side.upper()}): P(win) = {mj_prob*100:.1f}% < {self.parameters.get('meta_judge_min_prob', 0.54)*100:.1f}%.")
+                        continue
+                    logger.info(f"[+] [META-JUDGE] Approvato {symbol} ({trade_side.upper()}): P(win) = {mj_prob*100:.1f}% [{mj_tier}] -> Size Multiplier: {meta_mult:.2f}x")
+
                 # Controllo Correlazione con Posizioni Aperte (Marginal Risk Sizing)
                 max_corr = 0.0
                 corr_sym = None
@@ -1492,8 +1555,8 @@ class NasdaqTimestralStrategy(Strategy):
                 if crypto_mult < 1.0:
                     logger.info(f"[*] CRYPTO VOLATILITY SIZING: {symbol} appartiene a {cand_cluster}. Size ridotta al {crypto_mult*100:.0f}% (moltiplicatore: {crypto_mult:.2f}x).")
 
-                # Formula: Quantità = Rischio Max * Moltiplicatore Bandit Q * Moltiplicatore Correlazione * Moltiplicatore Crypto / Distanza Stop
-                max_risk_dollars = portfolio_val * risk_pct * q_mult * corr_mult * crypto_mult
+                # Formula: Quantità = Rischio Max * Bandit Q * Correlazione * Crypto * Meta-Judge / Distanza Stop
+                max_risk_dollars = portfolio_val * risk_pct * q_mult * corr_mult * crypto_mult * meta_mult
                 qty = int(max_risk_dollars / risk_distance)
 
                 # Cap Massimo per singolo titolo
@@ -1528,7 +1591,7 @@ class NasdaqTimestralStrategy(Strategy):
                     continue
 
                 # E. Esecuzione Ordine (Buy per Long, Sell per Short)
-                logger.info(f"[+] SEGNALE {trade_side.upper()} VALIDATO per {symbol}! (Bandit Q={q_mult:.2f}x | Corr={corr_mult:.2f}x | VaR={var_pct:.2f}%)")
+                logger.info(f"[+] SEGNALE {trade_side.upper()} VALIDATO per {symbol}! (Bandit Q={q_mult:.2f}x | MetaJudge={mj_prob*100:.1f}% [{meta_mult:.2f}x] | Corr={corr_mult:.2f}x | VaR={var_pct:.2f}%)")
                 logger.info(f"    Prezzo: ${curr_price:.2f} | Stop Dinamico: ${dynamic_stop:.2f} | Quantita': {qty} azioni")
                 logger.info(f"    Rendimento atteso: {t_res['expected_return_pct']:+.2f}% | Score News: {news_res['sentiment_score']:+.2f}")
 
@@ -1548,6 +1611,7 @@ class NasdaqTimestralStrategy(Strategy):
                         f"{icon} <b>NUOVO ORDINE INVIATO ({trade_side.upper()})</b>\n\n"
                         f"• Titolo: <b>{symbol}</b> ({cand_cluster})\n"
                         f"• Modello Trigger: <b>{trigger_reason}</b>\n"
+                        f"• Meta-Judge LightGBM: <b>{mj_prob*100:.1f}%</b> ({mj_tier} | Size: <b>{meta_mult:.2f}x</b>)\n"
                         f"• Azioni: <b>{qty}</b> (Rating Bandit: <b>{q_mult:.2f}x</b> | Corr: <b>{corr_mult:.2f}x</b>{crypto_str})\n"
                         f"• Prezzo: <b>${curr_price:.2f}</b> (Controvalore: ${costo_totale:,.2f})\n"
                         f"• Stop Dinamico: <b>${dynamic_stop:.2f}</b> (Respiro: {atr_mult:.1f}x ATR)\n"

@@ -54,6 +54,9 @@ RISK_CONFIG = {
     "MAX_STOP_LOSS_PCT": 8.5,                # Tetto massimo distanza stop loss (8.5% per non bloccare titoli high-beta; il rischio in $ resta invariato)
     "NEWS_VETO_LONG_MIN_SENTIMENT": -0.50,   # Soglia minima sentiment Gemini per bloccare un LONG (solo notizie nettamente negative)
     "NEWS_VETO_SHORT_MAX_SENTIMENT": 0.55,   # Soglia massima sentiment Gemini per bloccare uno SHORT (solo catalizzatori fortemente positivi)
+    "META_JUDGE_ENABLED": True,              # Attiva il Giudice Finale LightGBM (Meta-Labeling + Dynamic Confidence Sizing)
+    "META_JUDGE_MIN_PROB": 0.54,             # Probabilità minima P(win) richiesta per autorizzare un trade
+    "META_JUDGE_HIGH_PROB": 0.60,            # Soglia alta confidenza P(win) per boost size a 1.20x
 }
 
 # Mappatura Cluster Settoriali per Anti-Concentrazione
