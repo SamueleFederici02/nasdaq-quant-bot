@@ -12,100 +12,28 @@ import time
 from pathlib import Path
 from typing import Dict, Any, List
 
-import numpy as np
 import pandas as pd
-import torch
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
 from config import DEFAULT_SYMBOLS, get_symbol_cluster  # noqa: E402
-from timestral_engine import TimestralEngine  # noqa: E402
 from adaptive_learner import compute_infinite_profit_lock  # noqa: E402
+from features import (  # noqa: E402
+    TIMESTRAL_CONTEXT_LEN,
+    bar_features,
+    build_base_features,
+    ema_series,
+    initial_stop,
+    prepare_daily_context,
+    prepare_qqq_hourly_context,
+    qqq_features_at,
+    session_stats,
+)
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 CKPT_DIR = DATA_DIR / "checkpoints"
 CKPT_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def compute_atr_from_arrays(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int = 14) -> float:
-    n = min(period + 1, len(closes))
-    if n < 2:
-        return float(closes[-1]) * 0.018 if len(closes) > 0 else 1.0
-    h = highs[-n + 1:]
-    l = lows[-n + 1:]
-    prev_c = closes[-n:-1]
-    tr = np.maximum(h - l, np.maximum(np.abs(h - prev_c), np.abs(l - prev_c)))
-    return float(np.mean(tr)) if len(tr) > 0 else float(closes[-1]) * 0.018
-
-
-def parse_timestral_batch(
-    engine: TimestralEngine,
-    contexts: List[np.ndarray],
-    prediction_length: int = 6,
-    batch_size: int = 64,
-) -> List[Dict[str, Any]]:
-    """Esegue inferenza Timestral-209M in batch su una lista di serie di lunghezza fissa."""
-    results: List[Dict[str, Any]] = []
-    for start in range(0, len(contexts), batch_size):
-        chunk = contexts[start:start + batch_size]
-        arr = np.stack(chunk, axis=0).astype(np.float32)  # (B, T)
-        tensor = torch.from_numpy(arr).unsqueeze(1).to(engine.device)  # (B, 1, T)
-        with torch.no_grad():
-            forecast = engine.forecaster.forecast(context=tensor, prediction_length=prediction_length)
-
-        q05_all = forecast.quantile(0.05).cpu().numpy()  # (B, 1, H) or (B, H)
-        q50_all = forecast.median.cpu().numpy()
-        q95_all = forecast.quantile(0.95).cpu().numpy()
-
-        # Normalizza a shape (B, H)
-        if q05_all.ndim == 3:
-            q05_all = q05_all[:, 0, :]
-            q50_all = q50_all[:, 0, :]
-            q95_all = q95_all[:, 0, :]
-
-        for k in range(len(chunk)):
-            prices = chunk[k]
-            last_price = float(prices[-1])
-            q05 = q05_all[k]
-            q50 = q50_all[k]
-            q95 = q95_all[k]
-
-            pred_end = float(q50[-1])
-            dyn_stop_long = float(q05[0])
-            dyn_stop_short = float(q95[0])
-            if dyn_stop_short <= last_price:
-                dyn_stop_short = last_price * 1.012
-            target_high = float(q95[-1])
-            target_low = float(q05[-1])
-
-            exp_ret = ((pred_end - last_price) / last_price) * 100.0
-            stop_dist_long_pct = ((last_price - dyn_stop_long) / last_price) * 100.0
-            stop_dist_short_pct = ((dyn_stop_short - last_price) / last_price) * 100.0
-
-            q50_list = [float(x) for x in q50]
-            early = q50_list[:min(3, len(q50_list))]
-            early_drop = max(0.0, ((last_price - min(early)) / last_price) * 100.0)
-            early_spike = max(0.0, ((max(early) - last_price) / last_price) * 100.0)
-
-            path_long = (early_drop <= stop_dist_long_pct * 0.8) and (pred_end > q50_list[0])
-            path_short = (early_spike <= stop_dist_short_pct * 0.8) and (pred_end < q50_list[0])
-
-            upside = max(0.001, target_high - pred_end)
-            downside = max(0.001, pred_end - target_low)
-            skew = round(downside / upside, 2)
-
-            results.append({
-                "expected_return_pct": round(exp_ret, 2),
-                "dynamic_stop_loss": round(dyn_stop_long, 2),
-                "dynamic_stop_loss_short": round(dyn_stop_short, 2),
-                "skewness_ratio": skew,
-                "early_drop_pct": round(early_drop, 2),
-                "early_spike_pct": round(early_spike, 2),
-                "path_consistent_long": path_long,
-                "path_consistent_short": path_short,
-            })
-    return results
 
 
 def simulate_trade_outcome(
@@ -172,59 +100,19 @@ def simulate_trade_outcome(
     return {"pnl_pct": round(net_pnl, 3), "label_win": 1 if net_pnl > 0.0 else 0, "exit_reason": "eod_cash_sweep", "mfe_pct": round(mfe_pct, 3), "mae_pct": round(mae_pct, 3)}
 
 
-def prepare_daily_context(df_daily: pd.DataFrame) -> Dict[str, pd.DataFrame]:
-    """Pre-calcola SMA20 Daily, ATR14 Daily, RS 5d vs QQQ e Quality RS senza look-ahead bias."""
-    df_daily = df_daily.copy()
-    df_daily["date_str"] = pd.to_datetime(df_daily["timestamp"]).dt.strftime("%Y-%m-%d")
-    qqq_d = df_daily[df_daily["symbol"] == "QQQ"].set_index("date_str")
-    qqq_ret5 = qqq_d["close"].pct_change(5) * 100.0
-
-    ctx = {}
-    for sym, grp in df_daily.groupby("symbol"):
-        g = grp.sort_values("date_str").reset_index(drop=True)
-        g["sma20_prev"] = g["close"].rolling(20).mean().shift(1)
-        g["ret5_prev"] = (g["close"].pct_change(5) * 100.0).shift(1)
-        tr = np.maximum(
-            g["high"] - g["low"],
-            np.maximum(np.abs(g["high"] - g["close"].shift(1)), np.abs(g["low"] - g["close"].shift(1))),
-        )
-        g["atr14_prev"] = tr.rolling(14).mean().shift(1)
-        g["close_prev"] = g["close"].shift(1)
-        g["qqq_ret5_prev"] = g["date_str"].map(qqq_ret5.shift(1))
-        g["rs_5d"] = g["ret5_prev"] - g["qqq_ret5_prev"]
-        norm_atr = (g["atr14_prev"] / g["close_prev"]) * 100.0
-        g["quality_rs"] = g["rs_5d"] / np.maximum(norm_atr, 0.5)
-        ctx[sym] = g.set_index("date_str")
-    return ctx
-
-
-def prepare_qqq_hourly_context(df_hourly: pd.DataFrame) -> pd.DataFrame:
-    """Pre-calcola contesto QQQ orario (intraday_pct, ema20_dist, bounce_from_low)."""
-    q = df_hourly[df_hourly["symbol"] == "QQQ"].sort_values("timestamp").copy()
-    q["ts_ny"] = pd.to_datetime(q["timestamp"]).dt.tz_convert("America/New_York")
-    q["date_str"] = q["ts_ny"].dt.strftime("%Y-%m-%d")
-    q["ema20"] = q["close"].ewm(span=20, adjust=False).mean()
-    q["dist_ema20_pct"] = ((q["close"] - q["ema20"]) / q["ema20"]) * 100.0
-
-    reg = q[q["is_regular_session"]].copy()
-    day_opens = reg.groupby("date_str")["open"].first()
-    reg["day_open"] = reg["date_str"].map(day_opens)
-    reg["session_low"] = reg.groupby("date_str")["low"].cummin()
-    reg["qqq_intraday_pct"] = ((reg["close"] - reg["day_open"]) / reg["day_open"]) * 100.0
-    reg["qqq_bounce_pct"] = ((reg["close"] - reg["session_low"]) / reg["session_low"]) * 100.0
-    return reg.set_index("timestamp")[["qqq_intraday_pct", "dist_ema20_pct", "qqq_bounce_pct"]]
-
-
 def process_symbol(
     sym: str,
     df_sym: pd.DataFrame,
     daily_ctx: pd.DataFrame,
     qqq_ctx: pd.DataFrame,
-    engine: TimestralEngine,
-    ctx_len: int = 196,
+    engine,
+    ctx_len: int = TIMESTRAL_CONTEXT_LEN,
     batch_size: int = 64,
 ) -> pd.DataFrame:
-    """Genera righe di training (feature + target simulato) per un singolo ticker usando batch inference."""
+    """
+    Genera righe di training (feature + target simulato) per un singolo ticker usando batch inference.
+    Tutte le feature passano dal modulo condiviso features.py (le stesse funzioni usate dal bot live).
+    """
     ckpt_file = CKPT_DIR / f"{sym}.parquet"
     if ckpt_file.exists():
         print(f"  [SKIP] {sym}: checkpoint già presente ({ckpt_file.name})")
@@ -235,13 +123,13 @@ def process_symbol(
     df_sym["ts_ny"] = pd.to_datetime(df_sym["timestamp"]).dt.tz_convert("America/New_York")
     df_sym["date_str"] = df_sym["ts_ny"].dt.strftime("%Y-%m-%d")
 
-    closes_all = df_sym["close"].values
-    highs_all = df_sym["high"].values
-    lows_all = df_sym["low"].values
-    ema20_all = pd.Series(closes_all).ewm(span=20, adjust=False).mean().values
-
-    reg_df = df_sym[df_sym["is_regular_session"]]
-    day_opens = reg_df.groupby("date_str")["open"].first().to_dict()
+    opens_all = df_sym["open"].values.astype(float)
+    closes_all = df_sym["close"].values.astype(float)
+    highs_all = df_sym["high"].values.astype(float)
+    lows_all = df_sym["low"].values.astype(float)
+    dates_all = df_sym["date_str"].values
+    regular_all = df_sym["is_regular_session"].values.astype(bool)
+    ema20_all = ema_series(closes_all)
 
     # Step 1: Raccogli tutti i candidati validi e le finestre di lunghezza fissa ctx_len
     candidates = []
@@ -256,15 +144,16 @@ def process_symbol(
         if hour_ny < 10 or hour_ny >= 15:
             continue
 
-        d_str = row["date_str"]
-        day_open = day_opens.get(d_str)
-        if not day_open or day_open <= 0:
+        stats = session_stats(dates_all, regular_all, opens_all, highs_all, lows_all, i)
+        if not stats or stats["day_open"] <= 0:
             continue
 
         ts = row["timestamp"]
-        if ts not in qqq_ctx.index:
+        q_feats = qqq_features_at(qqq_ctx, ts)
+        if q_feats is None:
             continue
 
+        d_str = row["date_str"]
         future_bars = df_sym[(df_sym["date_str"] == d_str) & (df_sym.index > i) & (df_sym["is_regular_session"])]
         if future_bars.empty:
             continue
@@ -273,26 +162,23 @@ def process_symbol(
         if len(hist_win) != ctx_len:
             continue
 
-        candidates.append((i, row, d_str, day_open, ts, future_bars))
+        candidates.append((i, row, d_str, stats, q_feats, ts, future_bars))
         contexts.append(hist_win)
 
     if not candidates:
         return pd.DataFrame()
 
-    # Step 2: Inferenza Timestral-209M in batch!
-    t_preds = parse_timestral_batch(engine, contexts, prediction_length=6, batch_size=batch_size)
+    # Step 2: Inferenza Timestral-209M in batch (stessa interpretazione dei quantili del bot live)
+    t_preds = engine.predict_quantiles_batch(contexts, prediction_length=6, batch_size=batch_size)
 
     # Step 3: Costruzione feature + simulazione esito trade
     records: List[Dict[str, Any]] = []
     cluster_name = get_symbol_cluster(sym)
 
-    for (i, row, d_str, day_open, ts, future_bars), t_res in zip(candidates, t_preds):
-        q_row = qqq_ctx.loc[ts]
-        if isinstance(q_row, pd.DataFrame):
-            q_row = q_row.iloc[0]
-
-        curr_price = float(row["close"])
-        intraday_pct = ((curr_price - day_open) / day_open) * 100.0
+    for (i, row, d_str, stats, q_feats, ts, future_bars), t_res in zip(candidates, t_preds):
+        bar = bar_features(closes_all, highs_all, lows_all, ema20_all, i, **stats)
+        curr_price = bar["curr_price"]
+        intraday_pct = bar["intraday_pct"]
         exp_ret = float(t_res["expected_return_pct"])
 
         # Pre-filtro largo: simula solo se esiste un minimo bias AI o momentum intraday
@@ -301,75 +187,39 @@ def process_symbol(
         if not need_long and not need_short:
             continue
 
-        hist_start = max(0, i - 196)
-        atr = compute_atr_from_arrays(highs_all[hist_start:i + 1], lows_all[hist_start:i + 1], closes_all[hist_start:i + 1])
-        atr_pct = (atr / curr_price) * 100.0 if curr_price > 0 else 1.8
-        extension_in_atr = abs(curr_price - day_open) / atr if atr > 0 else 0.0
-
-        day_so_far = df_sym[(df_sym["date_str"] == d_str) & (df_sym.index <= i) & (df_sym["is_regular_session"])]
-        day_high = float(day_so_far["high"].max()) if not day_so_far.empty else curr_price
-        day_low = float(day_so_far["low"].min()) if not day_so_far.empty else curr_price
-        dist_day_high_pct = ((day_high - curr_price) / day_high) * 100.0 if day_high > 0 else 0.0
-        dist_day_low_pct = ((curr_price - day_low) / day_low) * 100.0 if day_low > 0 else 0.0
-
-        sma20_d = np.nan
-        rs_5d = 0.0
-        q_rs = 0.0
+        daily = {"sma20_prev": None, "rs_5d": 0.0, "quality_rs": 0.0}
         if daily_ctx is not None and d_str in daily_ctx.index:
             d_row = daily_ctx.loc[d_str]
-            sma20_d = float(d_row["sma20_prev"]) if pd.notna(d_row["sma20_prev"]) else np.nan
-            rs_5d = float(d_row["rs_5d"]) if pd.notna(d_row["rs_5d"]) else 0.0
-            q_rs = float(d_row["quality_rs"]) if pd.notna(d_row["quality_rs"]) else 0.0
+            daily = {
+                "sma20_prev": float(d_row["sma20_prev"]) if pd.notna(d_row["sma20_prev"]) else None,
+                "rs_5d": float(d_row["rs_5d"]) if pd.notna(d_row["rs_5d"]) else 0.0,
+                "quality_rs": float(d_row["quality_rs"]) if pd.notna(d_row["quality_rs"]) else 0.0,
+            }
 
-        dist_sma20_pct = ((curr_price - sma20_d) / sma20_d) * 100.0 if pd.notna(sma20_d) and sma20_d > 0 else 0.0
-        ema20_h = float(ema20_all[i])
-        dist_ema20_h_pct = ((curr_price - ema20_h) / ema20_h) * 100.0 if ema20_h > 0 else 0.0
-
-        cushion = max(curr_price * 0.018, 1.5 * atr)
         base_features = {
             "timestamp": ts,
             "date": d_str,
             "symbol": sym,
             "cluster": cluster_name,
-            "hour_ny": int(row["hour_ny"]),
-            "day_of_week": int(row["ts_ny"].weekday()),
             "curr_price": curr_price,
-            "intraday_pct": round(intraday_pct, 3),
-            "dist_sma20_pct": round(dist_sma20_pct, 3),
-            "dist_ema20_h_pct": round(dist_ema20_h_pct, 3),
-            "atr_pct": round(atr_pct, 3),
-            "extension_in_atr": round(extension_in_atr, 3),
-            "dist_day_high_pct": round(dist_day_high_pct, 3),
-            "dist_day_low_pct": round(dist_day_low_pct, 3),
-            "rs_5d": round(rs_5d, 3),
-            "quality_rs": round(q_rs, 3),
-            "qqq_intraday_pct": round(float(q_row["qqq_intraday_pct"]), 3),
-            "qqq_dist_ema20_pct": round(float(q_row["dist_ema20_pct"]), 3),
-            "qqq_bounce_pct": round(float(q_row["qqq_bounce_pct"]), 3),
-            "tim_exp_ret_pct": exp_ret,
-            "tim_skew_ratio": float(t_res["skewness_ratio"]),
-            "tim_early_drop_pct": float(t_res["early_drop_pct"]),
-            "tim_early_spike_pct": float(t_res["early_spike_pct"]),
-            "tim_path_long": int(t_res["path_consistent_long"]),
-            "tim_path_short": int(t_res["path_consistent_short"]),
+            **build_base_features(bar, daily, q_feats, t_res,
+                                  hour_ny=int(row["hour_ny"]), day_of_week=int(row["ts_ny"].weekday())),
         }
 
         if need_long:
-            stop_long = round(min(t_res["dynamic_stop_loss"], curr_price - cushion), 2)
-            stop_dist_long = ((curr_price - stop_long) / curr_price) * 100.0
-            if 1.4 <= stop_dist_long <= 8.5:
-                sim_l = simulate_trade_outcome(future_bars, curr_price, stop_long, is_short=False)
+            st = initial_stop(curr_price, bar["atr"], t_res, "long")
+            if 1.4 <= st["stop_dist_pct"] <= 8.5:
+                sim_l = simulate_trade_outcome(future_bars, curr_price, st["stop_price"], is_short=False)
                 rec_l = dict(base_features)
-                rec_l.update({"side": "long", "stop_dist_pct": round(stop_dist_long, 3), **sim_l})
+                rec_l.update({"side": "long", "stop_dist_pct": round(st["stop_dist_pct"], 3), **sim_l})
                 records.append(rec_l)
 
         if need_short:
-            stop_short = round(max(t_res["dynamic_stop_loss_short"], curr_price + cushion), 2)
-            stop_dist_short = ((stop_short - curr_price) / curr_price) * 100.0
-            if 1.4 <= stop_dist_short <= 8.5:
-                sim_s = simulate_trade_outcome(future_bars, curr_price, stop_short, is_short=True)
+            st = initial_stop(curr_price, bar["atr"], t_res, "short")
+            if 1.4 <= st["stop_dist_pct"] <= 8.5:
+                sim_s = simulate_trade_outcome(future_bars, curr_price, st["stop_price"], is_short=True)
                 rec_s = dict(base_features)
-                rec_s.update({"side": "short", "stop_dist_pct": round(stop_dist_short, 3), **sim_s})
+                rec_s.update({"side": "short", "stop_dist_pct": round(st["stop_dist_pct"], 3), **sim_s})
                 records.append(rec_s)
 
     df_out = pd.DataFrame(records)
@@ -395,6 +245,7 @@ def main():
     qqq_ctx = prepare_qqq_hourly_context(df_hourly)
 
     print("[*] Caricamento Timestral-209M...")
+    from timestral_engine import TimestralEngine
     engine = TimestralEngine(model_id="mistralai/Timestral-209M")
 
     target_symbols = [s for s in DEFAULT_SYMBOLS if s not in ("QQQ", "SPY")]

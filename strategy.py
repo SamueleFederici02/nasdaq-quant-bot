@@ -20,11 +20,29 @@ from news_guardian import NewsGuardian
 from notifier import send_notification
 from adaptive_learner import AdaptiveLearner, compute_infinite_profit_lock
 from meta_judge import MetaJudge
+from features import (
+    TIMESTRAL_CONTEXT_LEN,
+    build_base_features,
+    completed_bars,
+    daily_features_asof,
+    hourly_snapshot,
+    initial_stop,
+    normalize_bars,
+    prepare_qqq_hourly_context,
+    qqq_features_at,
+)
+from market_clock import MarketClock
+from state_store import StateStore, prune_closed_positions
 
 logger = logging.getLogger("NasdaqTimestralStrategy")
 
 def compute_atr(df_sym, period: int = 14, default_pct: float = 0.018) -> float:
-    """Calcola l'Average True Range (ATR) orario per garantire un cuscinetto di respiro anti-rumore."""
+    """
+    ATR orario CON pavimento percentuale (max(ATR, prezzo * default_pct)).
+    Usato solo per la gestione delle uscite e per il filtro anti-esaurimento, le cui soglie
+    sono state tarate su questo valore. Le feature del Meta-Judge e lo stop iniziale usano
+    invece l'ATR vero di features.py (come nel dataset di training).
+    """
     try:
         highs = df_sym["high"].tolist()
         lows = df_sym["low"].tolist()
@@ -80,8 +98,10 @@ class NasdaqTimestralStrategy(Strategy):
         "max_cluster_positions": RISK_CONFIG.get("MAX_CLUSTER_POSITIONS", 2),     # max 2 posizioni per cluster di settore
         "correlation_threshold": RISK_CONFIG.get("CORRELATION_THRESHOLD", 0.65),  # soglia correlazione elevata (taglio 40% size)
         "close_positions_at_eod": RISK_CONFIG.get("CLOSE_POSITIONS_AT_EOD", True), # Flat cash overnight anti-gap
-        "eod_close_time_est": RISK_CONFIG.get("EOD_CLOSE_TIME_EST", "15:50"),       # 15:50 EST (21:50 CET)
-        "eod_no_new_positions_est": RISK_CONFIG.get("EOD_NO_NEW_POSITIONS_EST", "15:45"), # Blocco ingressi pre-close
+        "eod_close_minutes_before_close": RISK_CONFIG.get("EOD_CLOSE_MINUTES_BEFORE_CLOSE", 10),   # Sweep N min prima della chiusura reale
+        "eod_no_new_minutes_before_close": RISK_CONFIG.get("EOD_NO_NEW_MINUTES_BEFORE_CLOSE", 15), # Blocco ingressi N min prima della chiusura reale
+        "server_stop_time_in_force": RISK_CONFIG.get("SERVER_STOP_TIME_IN_FORCE", "gtc"),           # Stop lato server Alpaca
+        "bars_cache_seconds": RISK_CONFIG.get("BARS_CACHE_SECONDS", 180),                            # Cache candele orarie
         "profit_reentry_cooldown_min": RISK_CONFIG.get("PROFIT_REENTRY_COOLDOWN_MIN", 15), # Minuti di pausa post gain/BE
         "crypto_size_multiplier": RISK_CONFIG.get("CRYPTO_SIZE_MULTIPLIER", 0.70),          # Riduzione size crypto/high beta
         "anti_exhaustion_atr_limit": RISK_CONFIG.get("ANTI_EXHAUSTION_ATR_LIMIT", 3.2),    # Limite max estensione da open
@@ -131,6 +151,7 @@ class NasdaqTimestralStrategy(Strategy):
         self.notified_tiers: Dict[str, int] = {}
         self.notified_tenaglia: Dict[str, bool] = {}
         self.stopped_trade_info: Dict[str, Dict[str, Any]] = {}
+        self.position_sides: Dict[str, str] = {}
 
         # Spunto 1: Macro Regime Switch QQQ con Isteresi & Debounce & V-Shape Recovery
         self.last_macro_regime: str = "NEUTRAL"
@@ -152,7 +173,279 @@ class NasdaqTimestralStrategy(Strategy):
 
         # Modulo Adaptive Learner (Contextual Bandits + Self-Tuning Parametri)
         self.learner = AdaptiveLearner()
+
+        # Orologio di mercato (calendario Alpaca: festività e sedute ridotte)
+        self.market_clock = MarketClock.from_alpaca(
+            ALPACA_CONFIG["API_KEY"], ALPACA_CONFIG["API_SECRET"], ALPACA_CONFIG.get("PAPER", True)
+        )
+
+        # Feature giornaliere condivise con il training (solo giorni chiusi)
+        self.daily_features: Dict[str, Dict[str, Any]] = {}
+
+        # Cache candele orarie e previsioni Timestral (una previsione per candela completata)
+        self._bars_cache: Dict[str, tuple] = {}
+        self._timestral_cache: Dict[str, tuple] = {}
+        self._qqq_ctx_cache: tuple = (None, None)
+
+        # Persistenza stato operativo (stop, prezzi di carico, picchi, cooldown)
+        self.state_store = StateStore()
+        saved = self.state_store.load()
+        self.active_stops.update({k: float(v) for k, v in saved["active_stops"].items()})
+        self.entry_prices.update({k: float(v) for k, v in saved["entry_prices"].items()})
+        self.peak_profits.update(saved["peak_profits"])
+        self.max_adverse_excursions.update(saved["max_adverse_excursions"])
+        self.notified_tiers.update(saved["notified_tiers"])
+        self.notified_tenaglia.update(saved["notified_tenaglia"])
+        self.ticker_cooldowns.update({k: v for k, v in saved["ticker_cooldowns"].items() if isinstance(v, datetime)})
+        self.stopped_trade_info.update(saved["stopped_trade_info"])
+        self.position_sides.update(saved["position_sides"])
         logger.info("[+] Strategia inizializzata e pronta per il monitoraggio!")
+
+    # ------------------------------------------------------------------
+    # Persistenza stato
+    # ------------------------------------------------------------------
+    def _state_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        return {
+            "active_stops": self.active_stops,
+            "entry_prices": self.entry_prices,
+            "peak_profits": self.peak_profits,
+            "max_adverse_excursions": self.max_adverse_excursions,
+            "notified_tiers": self.notified_tiers,
+            "notified_tenaglia": self.notified_tenaglia,
+            "ticker_cooldowns": self.ticker_cooldowns,
+            "stopped_trade_info": self.stopped_trade_info,
+            "position_sides": self.position_sides,
+        }
+
+    def _save_state(self):
+        self.state_store.save(self._state_snapshot())
+
+    # ------------------------------------------------------------------
+    # Dati di mercato condivisi (cache) e feature allineate al training
+    # ------------------------------------------------------------------
+    def _get_hourly_bars(self, symbol: str) -> pd.DataFrame:
+        """Candele orarie (28 giorni) con cache: le candele completate cambiano solo una volta l'ora."""
+        now = datetime.now()
+        ttl = self.parameters.get("bars_cache_seconds", 180)
+        cached = self._bars_cache.get(symbol)
+        if cached and (now - cached[0]).total_seconds() < ttl:
+            return cached[1]
+        lookback_days = self.parameters.get("timestral_lookback_days", 28)
+        req = StockBarsRequest(
+            symbol_or_symbols=symbol,
+            timeframe=TimeFrame.Hour,
+            start=now - timedelta(days=lookback_days),
+        )
+        df = normalize_bars(self.alpaca_data.get_stock_bars(req).df, symbol)
+        self._bars_cache[symbol] = (now, df)
+        return df
+
+    def _timestral_on_closes(self, symbol: str, cache_key, closes) -> Dict[str, Any]:
+        """Previsione Timestral sugli ultimi TIMESTRAL_CONTEXT_LEN close (cache per candela)."""
+        cached = self._timestral_cache.get(symbol)
+        if cached and cached[0] == cache_key:
+            return cached[1]
+        t_res = self.timestral.predict_quantiles(
+            list(closes[-TIMESTRAL_CONTEXT_LEN:]),
+            prediction_length=6,
+            max_skew_ratio_long=self.parameters.get("max_skew_ratio_long", 2.0),
+            min_skew_ratio_short=self.parameters.get("min_skew_ratio_short", 0.75),
+        )
+        self._timestral_cache[symbol] = (cache_key, t_res)
+        return t_res
+
+    def _exit_model_inputs(self, symbol: str):
+        """Candele completate + previsione Timestral per la gestione delle posizioni aperte."""
+        df = completed_bars(self._get_hourly_bars(symbol))
+        if df is None or len(df) < 30:
+            raise ValueError(f"Storico orario insufficiente per {symbol}")
+        closes = df["close"].tolist()
+        t_eval = self._timestral_on_closes(symbol, df.index[-1], closes)
+        return df, t_eval
+
+    def _get_qqq_context(self) -> pd.DataFrame:
+        df_q = completed_bars(self._get_hourly_bars("QQQ"))
+        if df_q is None or df_q.empty:
+            return pd.DataFrame()
+        last_ts = df_q.index[-1]
+        if self._qqq_ctx_cache[0] == last_ts:
+            return self._qqq_ctx_cache[1]
+        ctx = prepare_qqq_hourly_context(df_q)
+        self._qqq_ctx_cache = (last_ts, ctx)
+        return ctx
+
+    # ------------------------------------------------------------------
+    # Ordini: stop lato server e chiusure sicure
+    # ------------------------------------------------------------------
+    def _active_orders_for(self, symbol: str) -> list:
+        try:
+            return [o for o in self.get_orders()
+                    if getattr(o, "symbol", "") == symbol and hasattr(o, "is_active") and o.is_active()]
+        except Exception:
+            return []
+
+    def _sync_server_stop(self, symbol: str, qty: float, is_short: bool, stop_price: float):
+        """
+        Mantiene su Alpaca un ordine STOP allineato allo stop dinamico del bot.
+        Lo stop lato server può solo stringersi (come il cricchetto) e protegge la posizione
+        anche se il bot si blocca o il container si riavvia.
+        """
+        if not stop_price or stop_price <= 0 or qty <= 0:
+            return
+        target = round(float(stop_price), 2)
+        side = "buy" if is_short else "sell"
+        stop_orders = [o for o in self._active_orders_for(symbol) if getattr(o, "stop_price", None) is not None]
+
+        # Elimina eventuali stop duplicati
+        for extra in stop_orders[1:]:
+            try:
+                self.cancel_order(extra)
+            except Exception:
+                pass
+        current = stop_orders[0] if stop_orders else None
+
+        if current is not None:
+            try:
+                curr_qty = abs(float(getattr(current, "quantity", qty)))
+            except Exception:
+                curr_qty = qty
+            if abs(curr_qty - qty) > 1e-9:
+                # Quantità cambiata: annulla e ricrea
+                try:
+                    self.cancel_order(current)
+                except Exception:
+                    pass
+                current = None
+            else:
+                curr_stop = float(current.stop_price)
+                is_tighter = (target < curr_stop) if is_short else (target > curr_stop)
+                if not is_tighter or abs(target - curr_stop) < 0.01:
+                    return
+                try:
+                    self.modify_order(current, stop_price=target)
+                    logger.info(f"[SERVER STOP] {symbol}: stop Alpaca aggiornato ${curr_stop:.2f} -> ${target:.2f}")
+                    return
+                except Exception as e:
+                    logger.warning(f"[SERVER STOP] modify_order fallito per {symbol} ({e}): annullo e ricreo lo stop.")
+                    try:
+                        self.cancel_order(current)
+                        time.sleep(0.5)
+                    except Exception:
+                        pass
+                    current = None
+
+        try:
+            order = self.create_order(
+                symbol, quantity=qty, side=side, stop_price=target,
+                time_in_force=self.parameters.get("server_stop_time_in_force", "gtc"),
+            )
+            self.submit_order(order)
+            logger.info(f"[SERVER STOP] {symbol}: inserito stop Alpaca {side.upper()} {qty} @ ${target:.2f}")
+        except Exception as e:
+            logger.error(f"[SERVER STOP] Impossibile inserire lo stop Alpaca per {symbol}: {e}")
+
+    def _close_position(self, symbol: str, is_short: bool, fallback_qty: float) -> bool:
+        """
+        Annulla gli ordini attivi del simbolo (incluso lo stop lato server) e chiude a mercato
+        la quantità ANCORA in portafoglio. Se lo stop lato server è già stato eseguito non
+        invia nulla, evitando di aprire per errore una posizione nel verso opposto.
+        """
+        active = self._active_orders_for(symbol)
+        for o in active:
+            try:
+                self.cancel_order(o)
+            except Exception:
+                pass
+        if active:
+            time.sleep(1.0)
+
+        qty = fallback_qty
+        try:
+            pos = self.get_position(symbol)
+            if pos is None or float(pos.quantity) == 0:
+                logger.info(f"[CLOSE] {symbol}: posizione già chiusa (stop lato server eseguito). Nessun ordine inviato.")
+                return False
+            if (float(pos.quantity) < 0) != is_short:
+                logger.warning(f"[CLOSE] {symbol}: verso della posizione cambiato, nessun ordine inviato.")
+                return False
+            qty = abs(float(pos.quantity))
+        except Exception as e:
+            logger.debug(f"[CLOSE] get_position fallito per {symbol}: {e}. Uso quantità nota {fallback_qty}.")
+
+        close_order = self.create_order(symbol, quantity=qty, side="buy" if is_short else "sell")
+        self.submit_order(close_order)
+        return True
+
+    def _clear_position_state(self, symbol: str):
+        self.active_stops.pop(symbol, None)
+        self.entry_prices.pop(symbol, None)
+        self.last_stop_update.pop(symbol, None)
+        self.notified_tiers.pop(symbol, None)
+        self.notified_tenaglia.pop(symbol, None)
+        self.position_sides.pop(symbol, None)
+        try:
+            self.learner.clear_peak_price(symbol)
+            self.learner.clear_adverse_price(symbol)
+        except Exception:
+            pass
+
+    def _reconcile_closed_positions(self, pos_symbols: List[str], tracked_open: set):
+        """
+        Rileva le posizioni chiuse fuori dal ciclo del bot (stop lato server eseguito su Alpaca),
+        registra l'esito nell'Adaptive Learner e applica il cooldown.
+        """
+        for symbol in list(self.entry_prices.keys()):
+            if symbol in pos_symbols or symbol in self.pending_order_times or symbol in tracked_open:
+                continue
+            side = self.position_sides.get(symbol)
+            if side is None:
+                # La posizione non è mai stata vista in portafoglio: ordine di ingresso non eseguito/annullato
+                logger.info(f"[STATE] {symbol}: ordine di ingresso mai eseguito, rimuovo lo stato pendente.")
+                self._clear_position_state(symbol)
+                continue
+            entry = float(self.entry_prices.get(symbol, 0.0))
+            stop = float(self.active_stops.get(symbol, 0.0))
+            # Uscita stimata al prezzo dello stop (eseguito su Alpaca); in mancanza, ultimo prezzo
+            exit_price = stop if stop > 0 else (self.get_last_price(symbol) or entry)
+            is_short = (side == "short")
+            if entry > 0 and exit_price:
+                pnl_pct = ((entry - exit_price) / entry * 100) if is_short else ((exit_price - entry) / entry * 100)
+            else:
+                pnl_pct = 0.0
+            logger.warning(f"[SERVER STOP ESEGUITO] {symbol} non è più in portafoglio: chiusa da stop Alpaca (~{pnl_pct:+.2f}%).")
+            try:
+                send_notification(
+                    f"🛑 <b>STOP LATO SERVER ESEGUITO (ALPACA)</b>\n\n"
+                    f"• Titolo: <b>{symbol}</b> ({'SHORT' if is_short else 'LONG'})\n"
+                    f"• Prezzo Carico: ${entry:.2f} | Stop: ${stop:.2f}\n"
+                    f"• Risultato stimato: <b>{pnl_pct:+.2f}%</b>"
+                )
+            except Exception:
+                pass
+            try:
+                self.learner.record_trade_result(
+                    symbol=symbol, side="short" if is_short else "long",
+                    pnl_pct=pnl_pct, pnl_dollars=0.0,
+                    exit_reason="stop_loss" if pnl_pct < 0 else "trailing_stop",
+                    peak_profit_pct=self.peak_profits.pop(symbol, 0.0),
+                    mae_pct=self.max_adverse_excursions.pop(symbol, 0.0),
+                )
+            except Exception as l_err:
+                logger.warning(f"Errore learner in riconciliazione: {l_err}")
+            if pnl_pct < 0:
+                self.ticker_cooldowns[symbol] = datetime.now() + timedelta(minutes=75)
+                self.stopped_trade_info[symbol] = {"side": "short" if is_short else "long",
+                                                   "price": exit_price, "date": datetime.now().date()}
+            else:
+                self.ticker_cooldowns[symbol] = datetime.now() + timedelta(
+                    minutes=self.parameters.get("profit_reentry_cooldown_min", 15))
+            self._clear_position_state(symbol)
+
+        # Pulisce eventuale stato residuo di simboli non più in portafoglio
+        keep = set(pos_symbols) | set(self.pending_order_times) | set(tracked_open)
+        removed = prune_closed_positions(self._state_snapshot(), keep)
+        if removed:
+            logger.info(f"[STATE] Rimosso stato residuo per posizioni non più aperte: {removed}")
 
     def evaluate_macro_regime(self) -> Dict[str, Any]:
         """
@@ -325,15 +618,6 @@ class NasdaqTimestralStrategy(Strategy):
             if df_daily.empty:
                 return
 
-            # Calcolo rendimento benchmark QQQ su 5 giorni
-            qqq_ret_5d = 0.0
-            if "QQQ" in df_daily.index:
-                q_bars = df_daily.loc["QQQ"]
-                if len(q_bars) >= 5:
-                    p_start = float(q_bars["close"].iloc[-5])
-                    p_now = float(q_bars["close"].iloc[-1])
-                    qqq_ret_5d = ((p_now - p_start) / p_start) * 100
-
             # Costruzione DataFrame dei rendimenti per Matrice di Covarianza & Correlazione
             try:
                 pivoted = df_daily.reset_index().pivot(index='timestamp', columns='symbol', values='close')
@@ -344,41 +628,20 @@ class NasdaqTimestralStrategy(Strategy):
             except Exception as e_cov:
                 logger.debug(f"Errore calcolo matrici di rischio: {e_cov}")
 
+            # Feature giornaliere calcolate SOLO su giorni chiusi (fino a ieri) con le stesse
+            # funzioni del dataset di training (features.daily_features_asof)
+            as_of = self.market_clock.now_ny().strftime("%Y-%m-%d")
+            q_daily = df_daily.loc["QQQ"] if "QQQ" in df_daily.index.get_level_values(0) else None
             for s in symbols:
-                if s in df_daily.index:
-                    s_bars = df_daily.loc[s]
-                    s_len = len(s_bars)
-                    if s_len >= 20:
-                        self.daily_sma20[s] = float(s_bars["close"].iloc[-20:].mean())
-                    elif s_len > 0:
-                        self.daily_sma20[s] = float(s_bars["close"].mean())
-
-                    # Calcolo ATR Daily 14 periodi
-                    if s_len >= 14:
-                        tr_list = []
-                        for k in range(max(1, s_len - 14), s_len):
-                            h = float(s_bars["high"].iloc[k])
-                            l = float(s_bars["low"].iloc[k])
-                            prev_c = float(s_bars["close"].iloc[k - 1])
-                            tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
-                            tr_list.append(tr)
-                        atr14 = float(sum(tr_list) / len(tr_list)) if tr_list else 1.0
+                if s in df_daily.index.get_level_values(0):
+                    feats = daily_features_asof(df_daily.loc[s], q_daily, as_of)
+                    self.daily_features[s] = feats
+                    if feats["sma20_prev"] is not None:
+                        self.daily_sma20[s] = feats["sma20_prev"]
                     else:
-                        atr14 = 1.0
-
-                    if s_len >= 5:
-                        s_start = float(s_bars["close"].iloc[-5])
-                        s_now = float(s_bars["close"].iloc[-1])
-                        s_ret_5d = ((s_now - s_start) / s_start) * 100
-                        raw_rs = s_ret_5d - qqq_ret_5d
-                        self.rs_scores[s] = raw_rs
-
-                        # Volatility-Adjusted Momentum: normalizzato per ATR%
-                        norm_atr_pct = (atr14 / s_now) * 100 if s_now > 0 else 2.0
-                        self.quality_rs_scores[s] = raw_rs / max(norm_atr_pct, 0.5)
-                    else:
-                        self.rs_scores[s] = 0.0
-                        self.quality_rs_scores[s] = 0.0
+                        self.daily_sma20.pop(s, None)
+                    self.rs_scores[s] = feats["rs_5d"]
+                    self.quality_rs_scores[s] = feats["quality_rs"]
 
             self.last_batch_trend_update = now
             logger.info(f"[*] Aggiornato trend macro e matrici di rischio su {len(self.daily_sma20)} titoli (SMA20, Quality RS, Covarianza)")
@@ -441,7 +704,14 @@ class NasdaqTimestralStrategy(Strategy):
     def on_trading_iteration(self):
         """
         Ciclo principale eseguito in automatico ogni 'sleeptime' secondi.
+        Lo stato operativo viene salvato su disco al termine di ogni ciclo.
         """
+        try:
+            self._trading_iteration()
+        finally:
+            self._save_state()
+
+    def _trading_iteration(self):
         logger.info("\n--- [CICLO SENTINELLA NASDAQ-100] ---")
         portfolio_val = self.get_portfolio_value()
         cash = self.get_cash()
@@ -450,34 +720,29 @@ class NasdaqTimestralStrategy(Strategy):
 
         logger.info(f"Portafoglio: ${portfolio_val:,.2f} | Liquidita': ${cash:,.2f} | Posizioni Aperte: {len(pos_symbols)} {pos_symbols}")
 
+        # Riconciliazione: posizioni chiuse da uno stop lato server mentre il bot non guardava
+        now_ts_rec = datetime.now()
+        self.pending_order_times = {s_: t for s_, t in self.pending_order_times.items() if (now_ts_rec - t).total_seconds() < 600}
+        open_order_symbols = {getattr(o, "symbol", "") for o in self.get_orders()
+                              if hasattr(o, "is_active") and o.is_active() and getattr(o, "stop_price", None) is None}
+        self._reconcile_closed_positions(pos_symbols, open_order_symbols)
+
         # ---------------------------------------------------------------------
         # 0. CONTROLLO END-OF-DAY CASH SWEEP (FLAT OVERNIGHT ANTI-GAP)
         # ---------------------------------------------------------------------
         close_eod_enabled = self.parameters.get("close_positions_at_eod", True)
         if close_eod_enabled:
-            try:
-                from zoneinfo import ZoneInfo
-                now_ny = datetime.now(ZoneInfo("America/New_York"))
-            except Exception:
-                from datetime import timezone
-                now_ny = datetime.now(timezone.utc) - timedelta(hours=5)
-
-            sweep_hour, sweep_min = 15, 50
-            try:
-                t_parts = self.parameters.get("eod_close_time_est", "15:50").split(":")
-                sweep_hour, sweep_min = int(t_parts[0]), int(t_parts[1])
-            except Exception:
-                pass
-
-            is_eod_sweep_active = (now_ny.weekday() < 5) and (
-                (now_ny.hour == sweep_hour and now_ny.minute >= sweep_min) or (now_ny.hour >= 16)
-            )
+            now_ny = self.market_clock.now_ny()
+            session = self.market_clock.today(now_ny)
+            sweep_min_before = self.parameters.get("eod_close_minutes_before_close", 10)
+            is_eod_sweep_active = self.market_clock.is_eod_sweep_window(sweep_min_before, now_ny)
+            close_str = session.close.strftime('%H:%M') if session else "n/d"
 
             if is_eod_sweep_active:
                 if positions:
                     logger.warning(
-                        f"🌙 [END-OF-DAY CASH SWEEP] Orario NY: {now_ny.strftime('%H:%M:%S')} EST "
-                        f"(>= {sweep_hour:02d}:{sweep_min:02d}). Avvio liquidazione forzata di tutte le "
+                        f"🌙 [END-OF-DAY CASH SWEEP] Orario NY: {now_ny.strftime('%H:%M:%S')} "
+                        f"(chiusura reale oggi: {close_str}, sweep {sweep_min_before} min prima). Avvio liquidazione forzata di tutte le "
                         f"posizioni aperte ({len(positions)}) per azzerare il rischio overnight!"
                     )
                     for pos in positions:
@@ -487,21 +752,12 @@ class NasdaqTimestralStrategy(Strategy):
                         curr_price = self.get_last_price(symbol) or float(getattr(pos, "current_price", getattr(pos, "avg_entry_price", 0.0)))
                         entry_price = self.entry_prices.get(symbol, float(getattr(pos, "avg_entry_price", curr_price)))
 
-                        # 1. Cancella preventivamente gli ordini attivi/stop loss su Alpaca per liberare le quote
-                        active_orders = [o for o in self.get_orders() if getattr(o, "symbol", "") == symbol and hasattr(o, "is_active") and o.is_active()]
-                        for o in active_orders:
-                            try:
-                                self.cancel_order(o)
-                            except Exception:
-                                pass
-                        if active_orders:
-                            time.sleep(1.0)
-
-                        # 2. Invia ordine di chiusura a mercato
+                        # 1-2. Annulla ordini attivi (stop lato server incluso) e chiude a mercato la quantità residua
                         close_side = "buy" if is_short else "sell"
                         try:
-                            close_order = self.create_order(symbol, quantity=qty, side=close_side)
-                            self.submit_order(close_order)
+                            if not self._close_position(symbol, is_short, qty):
+                                self._clear_position_state(symbol)
+                                continue
                             logger.info(f"[EOD SWEEP ORDER] Inviato ordine di chiusura {close_side.upper()} per {qty} azioni di {symbol}")
                         except Exception as close_err:
                             logger.error(f"[EOD SWEEP ERROR] Errore chiusura {symbol}: {close_err}")
@@ -528,7 +784,7 @@ class NasdaqTimestralStrategy(Strategy):
                                 f"• Prezzo Uscita: <b>${curr_price:.2f}</b>\n"
                                 f"• Controvalore Liquidato: <b>${liq_val:,.2f}</b>\n"
                                 f"• Risultato Trade: {pnl_icon} <b>{pnl_sign}${pnl_dollars:,.2f} ({pnl_pct:+.2f}%)</b>\n"
-                                f"• Orario New York: <b>{now_ny.strftime('%H:%M:%S')} EST</b> (21:50 CET)\n"
+                                f"• Orario New York: <b>{now_ny.strftime('%H:%M:%S')}</b> (chiusura reale: {close_str})\n"
                                 f"• <i>Liquidazione automatica di fine seduta per azzerare al 100% il rischio gap notturno (Portafoglio 100% Cash overnight).</i>"
                             )
                         except Exception:
@@ -564,7 +820,7 @@ class NasdaqTimestralStrategy(Strategy):
                     logger.info("🌙 [END-OF-DAY CASH SWEEP] Tutte le posizioni sono state liquidate. Portafoglio flat al 100%.")
                     return
                 else:
-                    logger.info(f"🌙 [END-OF-DAY CASH SWEEP] Orario NY: {now_ny.strftime('%H:%M:%S')} EST. Portafoglio già 100% flat (nessuna posizione aperta). Nessuna nuova operazione.")
+                    logger.info(f"🌙 [END-OF-DAY CASH SWEEP] Orario NY: {now_ny.strftime('%H:%M:%S')} (chiusura reale: {close_str}). Portafoglio già 100% flat (nessuna posizione aperta). Nessuna nuova operazione.")
                     return
 
         # ---------------------------------------------------------------------
@@ -594,20 +850,11 @@ class NasdaqTimestralStrategy(Strategy):
                     curr_price = self.get_last_price(symbol) or float(getattr(pos, "current_price", getattr(pos, "avg_entry_price", 0.0)))
                     entry_price = self.entry_prices.get(symbol, float(getattr(pos, "avg_entry_price", curr_price)))
 
-                    # 1. Cancella ordini attivi
-                    active_orders = [o for o in self.get_orders() if getattr(o, "symbol", "") == symbol and hasattr(o, "is_active") and o.is_active()]
-                    for o in active_orders:
-                        try:
-                            self.cancel_order(o)
-                        except Exception:
-                            pass
-                    if active_orders:
-                        time.sleep(1.0)
-
-                    # 2. Invia ordine di chiusura BUY TO COVER
+                    # 1-2. Annulla ordini attivi (stop lato server incluso) e invia BUY TO COVER sulla quantità residua
                     try:
-                        close_order = self.create_order(symbol, quantity=qty, side="buy")
-                        self.submit_order(close_order)
+                        if not self._close_position(symbol, True, qty):
+                            self._clear_position_state(symbol)
+                            continue
                         logger.info(f"[V-RECOVERY FLUSH] Inviato ordine BUY TO COVER per {qty} azioni di {symbol}")
                     except Exception as err:
                         logger.error(f"[V-RECOVERY ERROR] Errore liquidazione short {symbol}: {err}")
@@ -677,6 +924,8 @@ class NasdaqTimestralStrategy(Strategy):
 
             is_short = pos.quantity < 0
             qty = abs(pos.quantity)
+            self.position_sides[symbol] = "short" if is_short else "long"
+            self.pending_order_times.pop(symbol, None)  # ordine di ingresso eseguito: non più pendente
 
             # Recupero o stima del prezzo di carico
             entry_price = self.entry_prices.get(symbol, 0.0)
@@ -693,49 +942,46 @@ class NasdaqTimestralStrategy(Strategy):
             self.learner.update_adverse_price(symbol, curr_price, is_short=is_short)
             self.max_adverse_excursions[symbol] = min(self.max_adverse_excursions.get(symbol, fav_pct), fav_pct)
 
-            # Spunto 3: Verifica e sincronizzazione Emergency Stop Catastrofico su Alpaca (-4.5%)
-            has_active_stop_order = any(getattr(o, "symbol", "") == symbol and getattr(o, "stop_price", None) is not None and hasattr(o, "is_active") and o.is_active() for o in self.get_orders())
-            if not has_active_stop_order and entry_price > 0:
-                try:
-                    emerg_side = "sell" if not is_short else "buy"
-                    emerg_stop_price = round(entry_price * 0.955 if not is_short else entry_price * 1.045, 2)
-                    emerg_order = self.create_order(symbol, quantity=qty, side=emerg_side, stop_price=emerg_stop_price)
-                    self.submit_order(emerg_order)
-                    logger.info(f"[EMERGENCY STOP ALPACA] Inserita protezione catastrofica server-side per {symbol}: Stop a ${emerg_stop_price:.2f} ({emerg_side.upper()})")
-                except Exception as e_err:
-                    logger.warning(f"Errore registrazione Emergency Stop per {symbol}: {e_err}")
+            stop_price = float(self.active_stops.get(symbol, 0.0))
 
-            stop_price = self.active_stops.get(symbol, 0.0)
-
-            # Auto-Recovery se assente
+            # Auto-Recovery se assente (es. riavvio senza stato salvato):
+            # 1) adotta lo stop già presente su Alpaca; 2) altrimenti ricalcola, ma mai più largo
+            #    di MAX_STOP_LOSS_PCT dal prezzo di carico (il rischio non si allarga dopo un riavvio).
             if stop_price == 0.0:
+                server_stops = [o for o in self._active_orders_for(symbol) if getattr(o, "stop_price", None) is not None]
+                if server_stops:
+                    stop_price = float(server_stops[0].stop_price)
+                    self.active_stops[symbol] = stop_price
+                    self.last_stop_update[symbol] = datetime.now()
+                    logger.info(f"[+] Stop di {symbol} ripristinato dall'ordine stop già attivo su Alpaca: ${stop_price:.2f}")
+            if stop_price == 0.0:
+                max_stop_frac = self.parameters.get("max_stop_loss_pct", 8.5) / 100.0
                 try:
-                    lookback_days = self.parameters.get("timestral_lookback_days", 28)
-                    req_bars = StockBarsRequest(
-                        symbol_or_symbols=symbol,
-                        timeframe=TimeFrame.Hour,
-                        start=datetime.now() - timedelta(days=lookback_days)
-                    )
-                    b_df = self.alpaca_data.get_stock_bars(req_bars).df
-                    df_sym_b = b_df.loc[symbol] if symbol in b_df.index else b_df
-                    sym_closes = df_sym_b["close"].tolist()
-                    t_eval = self.timestral.predict_quantiles(sym_closes, prediction_length=6)
+                    df_sym_b, t_eval = self._exit_model_inputs(symbol)
                     atr = compute_atr(df_sym_b, period=14, default_pct=0.018)
                     cushion = max(curr_price * 0.018, 1.5 * atr)
 
                     if is_short:
                         raw_stop = t_eval["dynamic_stop_loss_short"]
-                        stop_price = round(max(raw_stop, curr_price + cushion), 2)
+                        stop_price = max(raw_stop, curr_price + cushion)
+                        if entry_price > 0:
+                            stop_price = min(stop_price, entry_price * (1.0 + max_stop_frac))
                     else:
                         raw_stop = t_eval["dynamic_stop_loss"]
-                        stop_price = round(min(raw_stop, curr_price - cushion), 2)
-
-                    self.active_stops[symbol] = stop_price
-                    self.last_stop_update[symbol] = datetime.now()
+                        stop_price = min(raw_stop, curr_price - cushion)
+                        if entry_price > 0:
+                            stop_price = max(stop_price, entry_price * (1.0 - max_stop_frac))
+                    stop_price = round(stop_price, 2)
                     dist_pct = abs(curr_price - stop_price) / curr_price * 100
                     logger.info(f"[+] Stop Dinamico con RESPIRO ripristinato per {symbol} ({'SHORT' if is_short else 'LONG'}): ${stop_price:.2f} (Distanza: {dist_pct:.2f}%, Cushion: ${cushion:.2f})")
                 except Exception as ex:
-                    logger.warning(f"Impossibile ricalcolare stop per {symbol}: {ex}")
+                    # Ultima difesa: stop catastrofico a -4.5% dal carico, così la posizione non resta mai senza stop
+                    if entry_price > 0:
+                        stop_price = round(entry_price * 1.045 if is_short else entry_price * 0.955, 2)
+                    logger.warning(f"Impossibile ricalcolare stop per {symbol}: {ex}. Uso stop catastrofico ${stop_price:.2f}")
+                if stop_price > 0:
+                    self.active_stops[symbol] = stop_price
+                    self.last_stop_update[symbol] = datetime.now()
 
             # Cricchetto Profit-Lock a Scaglioni Infiniti (+1%, +2%, +3%, +4%, ... +N% all'infinito)
             meta_p = self.learner.get_meta_params()
@@ -817,16 +1063,7 @@ class NasdaqTimestralStrategy(Strategy):
             last_update = self.last_stop_update.get(symbol, datetime.min)
             if (now - last_update).total_seconds() >= 300:
                 try:
-                    lookback_days = self.parameters.get("timestral_lookback_days", 28)
-                    req_bars = StockBarsRequest(
-                        symbol_or_symbols=symbol,
-                        timeframe=TimeFrame.Hour,
-                        start=datetime.now() - timedelta(days=lookback_days)
-                    )
-                    b_df = self.alpaca_data.get_stock_bars(req_bars).df
-                    df_sym_b = b_df.loc[symbol] if symbol in b_df.index else b_df
-                    sym_closes = df_sym_b["close"].tolist()
-                    t_eval = self.timestral.predict_quantiles(sym_closes, prediction_length=6)
+                    df_sym_b, t_eval = self._exit_model_inputs(symbol)
                     self.last_stop_update[symbol] = now
                     atr = compute_atr(df_sym_b, period=14, default_pct=0.018)
                     min_cushion = max(curr_price * 0.012, 1.0 * atr)
@@ -895,30 +1132,12 @@ class NasdaqTimestralStrategy(Strategy):
             if is_short and stop_price > 0 and curr_price >= stop_price:
                 stop_hit = True
                 logger.warning(f"[!] STOP LOSS COLPITO (SHORT) per {symbol}: Prezzo ${curr_price:.2f} >= Stop ${stop_price:.2f}")
-                # Spunto 3: Cancella preventivamente Emergency Stop per liberare le quote su Alpaca
-                active_orders = [o for o in self.get_orders() if getattr(o, "symbol", "") == symbol and hasattr(o, "is_active") and o.is_active()]
-                for o in active_orders:
-                    try:
-                        self.cancel_order(o)
-                    except Exception:
-                        pass
-                if active_orders:
-                    time.sleep(1.0)
-                close_order = self.create_order(symbol, quantity=qty, side="buy") # Buy to cover
-                self.submit_order(close_order)
+                # Annulla lo stop lato server e copre a mercato solo se la posizione è ancora aperta
+                self._close_position(symbol, True, qty)
             elif not is_short and stop_price > 0 and curr_price <= stop_price:
                 stop_hit = True
                 logger.warning(f"[!] STOP LOSS COLPITO (LONG) per {symbol}: Prezzo ${curr_price:.2f} <= Stop ${stop_price:.2f}")
-                active_orders = [o for o in self.get_orders() if getattr(o, "symbol", "") == symbol and hasattr(o, "is_active") and o.is_active()]
-                for o in active_orders:
-                    try:
-                        self.cancel_order(o)
-                    except Exception:
-                        pass
-                if active_orders:
-                    time.sleep(1.0)
-                close_order = self.create_order(symbol, quantity=qty, side="sell")
-                self.submit_order(close_order)
+                self._close_position(symbol, False, qty)
 
             if stop_hit:
                 side_str = "SHORT (Buy to cover)" if is_short else "LONG (Vendita)"
@@ -991,22 +1210,15 @@ class NasdaqTimestralStrategy(Strategy):
 
                 continue
 
+            # Stop lato server su Alpaca allineato allo stop dinamico (protegge anche se il bot si ferma)
+            self._sync_server_stop(symbol, qty, is_short, stop_price)
+
             # Controllo Hard Exit Pre-Trimestrale: se la trimestrale è oggi (AMC) o domani mattina (BMO), liquidare per azzerare rischio overnight
             hard_exit = self.news_guardian.check_hard_exit_pre_earnings(symbol)
             if hard_exit.get("must_exit", False):
                 logger.warning(f"[!] HARD EXIT PRE-EARNINGS per {symbol}: {hard_exit['reason']}")
-                # Spunto 3: Cancella preventivamente Emergency Stop per liberare le quote su Alpaca
-                active_orders = [o for o in self.get_orders() if getattr(o, "symbol", "") == symbol and hasattr(o, "is_active") and o.is_active()]
-                for o in active_orders:
-                    try:
-                        self.cancel_order(o)
-                    except Exception:
-                        pass
-                if active_orders:
-                    time.sleep(1.0)
-                close_side = "buy" if is_short else "sell"
-                close_order = self.create_order(symbol, quantity=qty, side=close_side)
-                self.submit_order(close_order)
+                # Annulla lo stop lato server e chiude a mercato solo se la posizione è ancora aperta
+                self._close_position(symbol, is_short, qty)
 
                 entry = self.entry_prices.get(symbol, curr_price)
                 if is_short:
@@ -1080,18 +1292,8 @@ class NasdaqTimestralStrategy(Strategy):
             news_eval = self.news_guardian.evaluate_symbol_safety(symbol, side="short" if is_short else "long")
             if news_eval.get("emergency_exit_required", False):
                 logger.warning(f"[!] VETO D'EMERGENZA NEWS per {symbol} ({'SHORT' if is_short else 'LONG'}): {news_eval['reason']}")
-                # Spunto 3: Cancella preventivamente Emergency Stop per liberare le quote su Alpaca
-                active_orders = [o for o in self.get_orders() if getattr(o, "symbol", "") == symbol and hasattr(o, "is_active") and o.is_active()]
-                for o in active_orders:
-                    try:
-                        self.cancel_order(o)
-                    except Exception:
-                        pass
-                if active_orders:
-                    time.sleep(1.0)
-                close_side = "buy" if is_short else "sell"
-                close_order = self.create_order(symbol, quantity=qty, side=close_side)
-                self.submit_order(close_order)
+                # Annulla lo stop lato server e chiude a mercato solo se la posizione è ancora aperta
+                self._close_position(symbol, is_short, qty)
 
                 entry = self.entry_prices.get(symbol, curr_price)
                 if is_short:
@@ -1168,36 +1370,19 @@ class NasdaqTimestralStrategy(Strategy):
             logger.info(f"[*] Riserva di liquidita' attiva (richiesti ${min_required_cash:,.2f}, disponibili ${cash:,.2f}). Nessun nuovo acquisto.")
             return
 
-        # Controllo finestra pre-chiusura seduta: nessuna nuova operazione dopo le 15:45 EST (21:45 CET)
-        no_new_hour, no_new_min = 15, 45
-        try:
-            nn_parts = self.parameters.get("eod_no_new_positions_est", "15:45").split(":")
-            no_new_hour, no_new_min = int(nn_parts[0]), int(nn_parts[1])
-        except Exception:
-            pass
-
-        try:
-            from zoneinfo import ZoneInfo
-            now_ny = datetime.now(ZoneInfo("America/New_York"))
-        except Exception:
-            from datetime import timezone
-            now_ny = datetime.now(timezone.utc) - timedelta(hours=5)
-
-        is_pre_close_cutoff = (now_ny.weekday() < 5) and (
-            (now_ny.hour == no_new_hour and now_ny.minute >= no_new_min) or (now_ny.hour >= 16)
-        )
-        if is_pre_close_cutoff:
-            logger.info(f"[*] Finestra pre-chiusura seduta attiva ({now_ny.strftime('%H:%M:%S')} EST >= {no_new_hour:02d}:{no_new_min:02d}). Nessun nuovo acquisto/short.")
+        # Controllo finestra pre-chiusura: nessuna nuova operazione negli ultimi N minuti prima della chiusura REALE
+        now_ny = self.market_clock.now_ny()
+        no_new_min_before = self.parameters.get("eod_no_new_minutes_before_close", 15)
+        if self.market_clock.is_entry_cutoff(no_new_min_before, now_ny):
+            mtc = self.market_clock.minutes_to_close(now_ny)
+            mtc_str = f"{mtc:.0f} min alla chiusura" if mtc is not None else "nessuna seduta oggi"
+            logger.info(f"[*] Finestra pre-chiusura seduta attiva ({now_ny.strftime('%H:%M:%S')} NY, {mtc_str}). Nessun nuovo acquisto/short.")
             return
 
-        # Controllo finestra apertura seduta (Buffer di Calma iniziale 9:30 - 9:40 EST / 15:30 - 15:40 CET)
-        # Nei primi N minuti dall'apertura di Wall Street le aste sono caotiche e piene di falsi breakout retail.
+        # Buffer di calma nei primi N minuti dall'apertura REALE (aste caotiche e falsi breakout)
         open_calm_min = self.parameters.get("market_open_calm_buffer_min", 10)
-        is_market_open_buffer = (now_ny.weekday() < 5) and (
-            now_ny.hour == 9 and (30 <= now_ny.minute < (30 + open_calm_min))
-        )
-        if is_market_open_buffer:
-            logger.info(f"[*] BUFFER CALMA APERTURA: Finestra di assestamento iniziale attiva ({now_ny.strftime('%H:%M:%S')} EST, 9:30-9:{30+open_calm_min:02d}). Nessun nuovo ingresso per evitare il caos di campana.")
+        if self.market_clock.is_open_buffer(open_calm_min, now_ny):
+            logger.info(f"[*] BUFFER CALMA APERTURA: primi {open_calm_min} minuti di seduta ({now_ny.strftime('%H:%M:%S')} NY). Nessun nuovo ingresso per evitare il caos di campana.")
             return
 
         # ---------------------------------------------------------------------
@@ -1241,54 +1426,41 @@ class NasdaqTimestralStrategy(Strategy):
 
         for symbol in symbols_to_scan:
             try:
-                # A. Recupero candele orarie recenti da Alpaca (Lookback ampliato per catturare cicli orari solidi)
-                lookback_days = self.parameters.get("timestral_lookback_days", 28)
-                req = StockBarsRequest(
-                    symbol_or_symbols=symbol,
-                    timeframe=TimeFrame.Hour,
-                    start=datetime.now() - timedelta(days=lookback_days)
-                )
-                bars_df = self.alpaca_data.get_stock_bars(req).df
-                if bars_df.empty:
+                # A. Snapshot alla chiusura dell'ultima candela oraria COMPLETATA (features.py):
+                #    stesse definizioni del dataset di training del Meta-Judge (apertura = prima candela
+                #    regolare, massimo/minimo di seduta, ATR vero, EMA20 oraria, contesto Timestral 196 candele).
+                snap = hourly_snapshot(self._get_hourly_bars(symbol))
+                if snap is None:
+                    logger.debug(f"[*] {symbol}: nessuna candela regolare completata oggi o storico insufficiente. Salto.")
                     continue
 
-                # Gestione MultiIndex (symbol, timestamp) restituito da Alpaca
-                if symbol in bars_df.index:
-                    df_sym = bars_df.loc[symbol]
-                else:
-                    df_sym = bars_df
-
-                if len(df_sym) < 30:
-                    continue
-
-                closes = df_sym["close"].tolist()
-                curr_price = float(closes[-1])
-                day_open = extract_regular_market_open(df_sym)
-                intraday_pct = ((curr_price - day_open) / day_open) * 100 if day_open > 0 else 0.0
+                curr_price = snap["curr_price"]        # prezzo di decisione = close della candela (come in training)
+                day_open = snap["day_open"]
+                intraday_pct = snap["intraday_pct"]
+                ema20_h = snap["ema20_h"]
+                atr_true = snap["atr"]
 
                 daily_sma20 = self.daily_sma20.get(symbol)
                 rs_val = self.rs_scores.get(symbol, 0.0)
 
                 # Spunto 3: Anti-Exhaustion Guard (Filtro Rubber-Band con Elasticità sui Breakout)
-                atr = compute_atr(df_sym, period=14)
-                extension_in_atr = abs(curr_price - day_open) / atr if atr > 0 else 0.0
+                # Le soglie 4.8x/5.8x sono state tarate sull'ATR con pavimento all'1.8% del prezzo:
+                # il filtro mantiene quel comportamento (la feature del modello usa invece l'ATR vero).
+                exhaustion_atr = max(atr_true, curr_price * 0.018)
+                exhaustion_ext = abs(curr_price - day_open) / exhaustion_atr if exhaustion_atr > 0 else 0.0
                 max_extension_limit = self.parameters.get("anti_exhaustion_atr_limit", 4.8)
                 # Breakout Elasticity: se il titolo è un leader con forza relativa eccezionale (RS >= +4.0%) e sopra open, concedi fino a 5.8x ATR
                 if rs_val >= 4.0 and curr_price > day_open:
                     max_extension_limit = max(max_extension_limit, 5.8)
 
-                if extension_in_atr > max_extension_limit:
-                    logger.info(f"[*] ANTI-EXHAUSTION GUARD: Bloccato ingresso su {symbol} (Estensione da Open: {extension_in_atr:.1f}x ATR > {max_extension_limit:.1f}x, {intraday_pct:+.2f}%). Rischio rimbalzo tecnico / squeeze. Salto trade.")
+                if exhaustion_ext > max_extension_limit:
+                    logger.info(f"[*] ANTI-EXHAUSTION GUARD: Bloccato ingresso su {symbol} (Estensione da Open: {exhaustion_ext:.1f}x ATR > {max_extension_limit:.1f}x, {intraday_pct:+.2f}%). Rischio rimbalzo tecnico / squeeze. Salto trade.")
                     continue
 
                 # B. Filtro 1: Predizione Serie Temporali Bidirezionale con Timestral-209M
                 # (Include Path Consistency Check anti-fossa e Skewness Asimmetrico anti fat-tail)
-                t_res = self.timestral.predict_quantiles(
-                    closes, 
-                    prediction_length=6,
-                    max_skew_ratio_long=self.parameters.get("max_skew_ratio_long", 2.0),
-                    min_skew_ratio_short=self.parameters.get("min_skew_ratio_short", 0.75)
-                )
+                # Una sola previsione per candela completata (cache), sugli stessi 196 close del training.
+                t_res = self._timestral_on_closes(symbol, snap["timestamp"], snap["context"])
 
                 trade_side = None
                 trigger_reason = "TIMESTRAL_AI"
@@ -1310,7 +1482,6 @@ class NasdaqTimestralStrategy(Strategy):
                         trigger_reason = "OUTLIER_BREAKDOWN_MOMENTUM"
                         logger.info(f"[+] OUTLIER BREAKDOWN SHORT autorizzato per {symbol}! (Intraday: {intraday_pct:+.2f}%, RS: {rs_val:+.2f}%).")
                 elif trade_side != "long" and regime != "RISK_OFF_BEARISH" and intraday_pct >= 2.5 and rs_val >= 2.0:
-                    ema20_h = float(pd.Series(closes).ewm(span=20, adjust=False).mean().iloc[-1]) if len(closes) >= 20 else curr_price
                     above_daily = (curr_price > daily_sma20) if daily_sma20 else True
                     if (
                         above_daily
@@ -1363,10 +1534,7 @@ class NasdaqTimestralStrategy(Strategy):
                         continue
 
                     # 3. Veto Ridosso Massimi: vietato shortare se il prezzo scambia a meno dello 0.8% dai massimi di giornata
-                    try:
-                        day_high = float(df_sym["high"].iloc[-min(7, len(df_sym)):].max())
-                    except Exception:
-                        day_high = curr_price
+                    day_high = snap["day_high"]  # massimo della seduta regolare di oggi
                     if day_high > 0 and curr_price >= (day_high * 0.992):
                         dist_high_pct = ((day_high - curr_price) / day_high) * 100
                         logger.info(f"[*] SHORT VETO: Bloccato short su {symbol} a ridosso dei massimi (${curr_price:.2f} vs High ${day_high:.2f}, distanza -{dist_high_pct:.2f}% < 0.8%). Rischio squeeze!")
@@ -1397,8 +1565,6 @@ class NasdaqTimestralStrategy(Strategy):
                     if trade_side == "long" and curr_price < daily_sma20:
                         dist_sma_pct = ((curr_price - daily_sma20) / daily_sma20) * 100
                         # Verifica se è un rimbalzo intraday convalidato su base oraria (Rebound Momentum)
-                        closes_s = df_sym["close"].tolist()
-                        ema20_h = float(pd.Series(closes_s).ewm(span=20, adjust=False).mean().iloc[-1]) if len(closes_s) >= 20 else curr_price
                         is_hourly_rebound = (
                             curr_price > ema20_h 
                             and intraday_pct > 0.30 
@@ -1447,31 +1613,29 @@ class NasdaqTimestralStrategy(Strategy):
                 meta_p = self.learner.get_meta_params()
                 q_mult = self.learner.get_ticker_multiplier(symbol)
 
-                min_stop_ratio = meta_p.get("min_stop_pct", 1.8) / 100.0
+                # Esecuzione al prezzo live; stop iniziale con la stessa formula del training
+                # (features.initial_stop: quantile Timestral vs cuscinetto con ATR vero),
+                # con i parametri di respiro auto-calibrati dall'Adaptive Learner.
+                exec_price = float(self.get_last_price(symbol) or curr_price)
+                exec_stop = initial_stop(
+                    exec_price, atr_true, t_res, trade_side,
+                    min_stop_pct=meta_p.get("min_stop_pct", 1.8),
+                    atr_multiplier=meta_p.get("atr_multiplier", 1.5),
+                )
+                dynamic_stop = exec_stop["stop_price"]
+                risk_distance = exec_stop["risk_distance"]
                 atr_mult = meta_p.get("atr_multiplier", 1.5)
-
-                atr = compute_atr(df_sym, period=14, default_pct=min_stop_ratio)
-                cushion = max(curr_price * min_stop_ratio, atr_mult * atr)
-
                 if trade_side == "long":
-                    raw_stop = t_res["dynamic_stop_loss"]
-                    # Respiro: lo stop non può essere più vicino di 'cushion' sotto il prezzo
-                    dynamic_stop = round(min(raw_stop, curr_price - cushion), 2)
-                    risk_distance = curr_price - dynamic_stop
                     risk_pct = self.parameters["risk_pct"]
                     cap_pct = self.parameters["max_cap"]
-                else: # Short
-                    raw_stop = t_res["dynamic_stop_loss_short"]
-                    # Respiro: lo stop non può essere più vicino di 'cushion' sopra il prezzo
-                    dynamic_stop = round(max(raw_stop, curr_price + cushion), 2)
-                    risk_distance = dynamic_stop - curr_price
+                else:  # Short
                     risk_pct = self.parameters["short_risk_pct"]
                     cap_pct = self.parameters["short_max_cap"]
 
                 # Controllo coerenza dello stop (distanza minima basata su meta_p, massima configurabile es. 8.5%)
-                stop_dist_pct = (risk_distance / curr_price) * 100
+                stop_dist_pct = exec_stop["stop_dist_pct"]
                 max_stop_pct = self.parameters.get("max_stop_loss_pct", 8.5)
-                if stop_dist_pct < (meta_p.get("min_stop_pct", 1.8) * 0.8):
+                if risk_distance <= 0 or stop_dist_pct < (meta_p.get("min_stop_pct", 1.8) * 0.8):
                     logger.info(f"[*] Stop Loss per {symbol} ({trade_side.upper()}) troppo compresso ({stop_dist_pct:.2f}%). Salto trade.")
                     continue
                 if stop_dist_pct > max_stop_pct:
@@ -1479,50 +1643,27 @@ class NasdaqTimestralStrategy(Strategy):
                     continue
 
                 # D-bis. Giudice Finale LightGBM (Meta-Labeling + Dynamic Confidence Sizing)
+                # Riga di feature costruita con features.build_base_features: identica al dataset di training.
                 meta_mult = 1.0
                 mj_prob = 0.57
                 mj_tier = "DISABLED"
                 if self.parameters.get("meta_judge_enabled", True):
-                    try:
-                        from zoneinfo import ZoneInfo
-                        ny_dt = datetime.now(ZoneInfo("America/New_York"))
-                    except Exception:
-                        from datetime import timezone
-                        ny_dt = datetime.now(timezone.utc) - timedelta(hours=5)
-
-                    ema20_h_val = float(pd.Series(closes).ewm(span=20, adjust=False).mean().iloc[-1]) if len(closes) >= 20 else curr_price
-                    dist_ema20_h_pct = ((curr_price - ema20_h_val) / ema20_h_val) * 100.0 if ema20_h_val > 0 else 0.0
-                    dist_sma20_pct = ((curr_price - daily_sma20) / daily_sma20) * 100.0 if daily_sma20 and daily_sma20 > 0 else 0.0
-                    atr_pct = (atr / curr_price) * 100.0 if curr_price > 0 else 1.8
-                    d_high_val = float(df_sym["high"].iloc[-min(7, len(df_sym)):].max())
-                    d_low_val = float(df_sym["low"].iloc[-min(7, len(df_sym)):].min())
-                    dist_day_high_pct = ((d_high_val - curr_price) / d_high_val) * 100.0 if d_high_val > 0 else 0.0
-                    dist_day_low_pct = ((curr_price - d_low_val) / d_low_val) * 100.0 if d_low_val > 0 else 0.0
-
-                    mj_res = self.meta_judge.evaluate(
+                    qqq_feats = qqq_features_at(self._get_qqq_context(), snap["timestamp"])
+                    if qqq_feats is None:
+                        logger.info(f"[*] [META-JUDGE] Contesto QQQ non disponibile per la candela {snap['timestamp']}: salto {symbol}.")
+                        continue
+                    daily_feats = self.daily_features.get(symbol, {"sma20_prev": None, "rs_5d": 0.0, "quality_rs": 0.0})
+                    base_feats = build_base_features(
+                        snap, daily_feats, qqq_feats, t_res,
+                        hour_ny=snap["hour_ny"], day_of_week=snap["day_of_week"],
+                    )
+                    # stop_dist_pct del modello: stessa formula e stessi parametri del simulatore di training
+                    feat_stop = initial_stop(curr_price, atr_true, t_res, trade_side)
+                    mj_res = self.meta_judge.evaluate_features(
+                        base_feats,
                         side=trade_side,
                         cluster=cand_cluster,
-                        hour_ny=ny_dt.hour,
-                        day_of_week=ny_dt.weekday(),
-                        intraday_pct=intraday_pct,
-                        dist_sma20_pct=dist_sma20_pct,
-                        dist_ema20_h_pct=dist_ema20_h_pct,
-                        atr_pct=atr_pct,
-                        extension_in_atr=extension_in_atr,
-                        dist_day_high_pct=dist_day_high_pct,
-                        dist_day_low_pct=dist_day_low_pct,
-                        rs_5d=rs_val,
-                        quality_rs=self.quality_rs_scores.get(symbol, 0.0),
-                        qqq_intraday_pct=macro.get("qqq_intraday_pct", 0.0),
-                        qqq_dist_ema20_pct=macro.get("qqq_dist_ema_pct", 0.0),
-                        qqq_bounce_pct=macro.get("bounce_from_low_pct", 0.0),
-                        tim_exp_ret_pct=t_res.get("expected_return_pct", 0.0),
-                        tim_skew_ratio=t_res.get("skewness_ratio", 1.0),
-                        tim_early_drop_pct=t_res.get("early_drop_pct", 0.0),
-                        tim_early_spike_pct=t_res.get("early_spike_pct", 0.0),
-                        tim_path_long=int(t_res.get("path_consistent_long", True)),
-                        tim_path_short=int(t_res.get("path_consistent_short", True)),
-                        stop_dist_pct=stop_dist_pct,
+                        stop_dist_pct=round(feat_stop["stop_dist_pct"], 3),
                         min_prob=self.parameters.get("meta_judge_min_prob", 0.54),
                         high_prob=self.parameters.get("meta_judge_high_prob", 0.60),
                     )
@@ -1560,11 +1701,11 @@ class NasdaqTimestralStrategy(Strategy):
                 qty = int(max_risk_dollars / risk_distance)
 
                 # Cap Massimo per singolo titolo
-                max_shares_cap = int((portfolio_val * cap_pct) / curr_price)
+                max_shares_cap = int((portfolio_val * cap_pct) / exec_price)
                 qty = min(qty, max_shares_cap)
 
                 # Controllo Portfolio VaR 95% Pre-Trade Guard (Risk Budgeting)
-                cand_dollar = qty * curr_price if trade_side == "long" else -qty * curr_price
+                cand_dollar = qty * exec_price if trade_side == "long" else -qty * exec_price
                 test_weights = {}
                 for p in positions:
                     p_price = self.get_last_price(p.symbol) or float(getattr(p, "avg_entry_price", 0.0))
@@ -1585,14 +1726,14 @@ class NasdaqTimestralStrategy(Strategy):
                     var_pct, var_dollars = max_var_pct, (portfolio_val * max_var_pct / 100.0)
 
                 # Verifica disponibilità liquidità
-                costo_totale = qty * curr_price
+                costo_totale = qty * exec_price
                 if costo_totale > (cash - min_required_cash) or qty <= 0:
                     logger.info(f"[*] Liquidita' insufficiente per {trade_side.upper()} {qty} azioni di {symbol}.")
                     continue
 
                 # E. Esecuzione Ordine (Buy per Long, Sell per Short)
                 logger.info(f"[+] SEGNALE {trade_side.upper()} VALIDATO per {symbol}! (Bandit Q={q_mult:.2f}x | MetaJudge={mj_prob*100:.1f}% [{meta_mult:.2f}x] | Corr={corr_mult:.2f}x | VaR={var_pct:.2f}%)")
-                logger.info(f"    Prezzo: ${curr_price:.2f} | Stop Dinamico: ${dynamic_stop:.2f} | Quantita': {qty} azioni")
+                logger.info(f"    Prezzo: ${exec_price:.2f} | Stop Dinamico: ${dynamic_stop:.2f} | Quantita': {qty} azioni")
                 logger.info(f"    Rendimento atteso: {t_res['expected_return_pct']:+.2f}% | Score News: {news_res['sentiment_score']:+.2f}")
 
                 order_side = "buy" if trade_side == "long" else "sell"
@@ -1600,7 +1741,7 @@ class NasdaqTimestralStrategy(Strategy):
                 self.submit_order(order)
                 self.pending_order_times[symbol] = datetime.now()
                 self.active_stops[symbol] = dynamic_stop
-                self.entry_prices[symbol] = curr_price
+                self.entry_prices[symbol] = exec_price
                 self.last_stop_update[symbol] = datetime.now()
 
                 # Notifica istantanea via n8n -> Telegram
@@ -1613,7 +1754,7 @@ class NasdaqTimestralStrategy(Strategy):
                         f"• Modello Trigger: <b>{trigger_reason}</b>\n"
                         f"• Meta-Judge LightGBM: <b>{mj_prob*100:.1f}%</b> ({mj_tier} | Size: <b>{meta_mult:.2f}x</b>)\n"
                         f"• Azioni: <b>{qty}</b> (Rating Bandit: <b>{q_mult:.2f}x</b> | Corr: <b>{corr_mult:.2f}x</b>{crypto_str})\n"
-                        f"• Prezzo: <b>${curr_price:.2f}</b> (Controvalore: ${costo_totale:,.2f})\n"
+                        f"• Prezzo: <b>${exec_price:.2f}</b> (Controvalore: ${costo_totale:,.2f})\n"
                         f"• Stop Dinamico: <b>${dynamic_stop:.2f}</b> (Respiro: {atr_mult:.1f}x ATR)\n"
                         f"• Portfolio VaR 95%: <b>{var_pct:.2f}%</b> (${var_dollars:,.2f})\n"
                         f"• Rendimento atteso Timestral: <b>{t_res['expected_return_pct']:+.2f}%</b>\n"

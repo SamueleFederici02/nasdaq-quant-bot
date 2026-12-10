@@ -46,7 +46,7 @@ During the Friday, Nov 20, 2026 trading session, AlphaStream generated **+$1,100
 - **Path Consistency & Skewness Guards**: Validates early forecast trajectories ($t+1, t+2, t+3$) and Downside-to-Upside tail dispersion ($D/U$) to eliminate trap entries.
 - **Dynamic Structural Stops**: Adaptive volatility cushions ($ATR$ + quantile boundary $q_{05}/q_{95}$) up to `8.5%` max stop cap (with constant fixed-dollar risk sizing) and server-side catastrophic emergency stops.
 - **Tenaglia Accelerated Profit Lock**: Ratchet mechanics lock up to 85% of peak gains once a trade exceeds $+2R$ favorable excursion.
-- **Flat-Overnight EOD Sweep**: Automatically liquidates speculative positions at 15:50 EST (21:50 CET), eliminating overnight gap exposure.
+- **Flat-Overnight EOD Sweep**: Automatically liquidates speculative positions 10 minutes before the *actual* close from Alpaca's market calendar (15:50 ET on normal days, 12:50 ET on early-close sessions), eliminating overnight gap exposure.
 - **Multi-Factor Risk Engine**: Curated 27-ticker watchlist, sector cluster caps, cross-asset correlation penalties, contextual bandit parameter tuning, and Finnhub/Gemini earnings & news shields (`-0.50` / `+0.55` thresholds).
 
 ---
@@ -91,7 +91,7 @@ Positions are dynamically managed throughout the trading session to lock in gain
 
 - **Market Open Buffer**: 10-minute quiet period (9:30–9:40 EST) to avoid opening-bell whipsaws.
 - **Accelerated Tenaglia**: When favorable excursion exceeds $+2R$, trailing stops instantly lock **85% of maximum peak profits**.
-- **15:50 EST EOD Sweep**: Closes 100% of open positions flat before the closing bell to ensure zero overnight holding risk.
+- **EOD Sweep (10 min before the real close)**: Closes 100% of open positions flat before the closing bell, including half-day sessions, to ensure zero overnight holding risk.
 
 ---
 
@@ -151,8 +151,31 @@ flowchart TD
 | `config.py` | Centralized repository of risk constants, 27-ticker curated watchlist (`TSLA` Long-Only), sector clusters, and operational schedules. |
 | `news_guardian.py` | Pre-trade news vetting and earnings blackout enforcement using Finnhub calendars and Google Gemini Flash-Lite. |
 | `adaptive_learner.py` | Contextual multi-armed bandit tuning parameters such as stop distances, break-even thresholds, and ticker weights based on real trade feedback. |
+| `features.py` | **Single source of truth for Meta-Judge features.** Used by both the research pipeline and the live bot, so the model sees in production exactly the features it was trained on (completed hourly bars only, true hourly ATR, regular-session day open/high/low, closed-day daily features). |
+| `market_clock.py` | Real session open/close from Alpaca's calendar (holidays and early closes); drives the EOD sweep, entry cut-off and open buffer. |
+| `state_store.py` | Atomic JSON persistence of stops, entry prices, peaks and cooldowns in `data/strategy_state.json`, so a restart never loosens a stop. |
 | `notifier.py` | Sends structured HTML telemetry and trade alerts to Telegram via webhook integration. |
 | `research/` | Offline ML research pipeline: `collect_historical_data.py` (24-month Alpaca bars), `build_meta_dataset.py` (batch Timestral + trade simulator), and `train_meta_model.py` (walk-forward LightGBM). |
+
+---
+
+## Operational Safety
+
+- **Server-side stops**: every open position has a GTC stop order on Alpaca that mirrors the bot's dynamic stop and is only ever tightened (via order replace). Positions stay protected if the bot or the container stops.
+- **Safe exits**: before any market exit the bot cancels the server stop and re-reads the position; if the stop already filled, nothing is sent (no accidental reverse position).
+- **Reconciliation**: positions closed by a server stop while the bot was not looking are detected, logged to the Adaptive Learner and put on cooldown.
+- **Decision timing**: entries are evaluated at the close of the last *completed* regular-session hourly bar, exactly like the training simulator. The first such bar (10:00 ET) completes at 11:00 ET, so new entries are taken between 11:00 ET and 15 minutes before the close.
+
+## Tests
+
+Offline unit tests (no API keys, no model download; Timestral is stubbed):
+
+```bash
+pip install pytest
+python -m pytest tests/unit
+```
+
+`tests/unit/test_feature_parity.py` rebuilds the training dataset on synthetic data and checks that the live bot computes identical Meta-Judge features for every sampled row.
 
 ---
 

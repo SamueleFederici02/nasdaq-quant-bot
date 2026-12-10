@@ -4,39 +4,22 @@ Addestra il meta-modello sui primi 18 mesi di dati (2024-12 -> 2026-06) e valuta
 alla cieca (Out-of-Sample) sugli ultimi 6 mesi (2026-06 -> 2026-12) senza data leakage.
 """
 import pickle
+import sys
 from pathlib import Path
-import numpy as np
 import pandas as pd
 import lightgbm as lgb
 from sklearn.metrics import roc_auc_score, log_loss
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR))
+
+from features import BASE_FEATURE_KEYS, DIRECTIONAL_FEATURES, add_directional_features  # noqa: E402
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DATASET_PATH = DATA_DIR / "meta_dataset.parquet"
 MODEL_PATH = DATA_DIR / "meta_model_lgbm.pkl"
 
-NUMERIC_FEATURES = [
-    "hour_ny",
-    "day_of_week",
-    "intraday_pct",
-    "dist_sma20_pct",
-    "dist_ema20_h_pct",
-    "atr_pct",
-    "extension_in_atr",
-    "dist_day_high_pct",
-    "dist_day_low_pct",
-    "rs_5d",
-    "quality_rs",
-    "qqq_intraday_pct",
-    "qqq_dist_ema20_pct",
-    "qqq_bounce_pct",
-    "tim_exp_ret_pct",
-    "tim_skew_ratio",
-    "tim_early_drop_pct",
-    "tim_early_spike_pct",
-    "tim_path_long",
-    "tim_path_short",
-    "stop_dist_pct",
-]
+NUMERIC_FEATURES = BASE_FEATURE_KEYS + ["stop_dist_pct"]
 
 CATEGORICAL_FEATURES = ["side", "cluster"]
 
@@ -69,23 +52,9 @@ def main():
     df.sort_values("timestamp", inplace=True)
     df.reset_index(drop=True, inplace=True)
 
-    # Aggiunge feature derivate di interazione (direzione vs trend/mercato)
-    df["side_num"] = np.where(df["side"] == "long", 1.0, -1.0)
-    df["dir_intraday_align"] = df["intraday_pct"] * df["side_num"]
-    df["dir_qqq_align"] = df["qqq_intraday_pct"] * df["side_num"]
-    df["dir_sma20_align"] = df["dist_sma20_pct"] * df["side_num"]
-    df["dir_ema20_align"] = df["dist_ema20_h_pct"] * df["side_num"]
-    df["dir_rs_align"] = df["rs_5d"] * df["side_num"]
-    df["dir_tim_align"] = df["tim_exp_ret_pct"] * df["side_num"]
-
-    extra_features = [
-        "dir_intraday_align",
-        "dir_qqq_align",
-        "dir_sma20_align",
-        "dir_ema20_align",
-        "dir_rs_align",
-        "dir_tim_align",
-    ]
+    # Aggiunge feature derivate di interazione (direzione vs trend/mercato) dal modulo condiviso
+    df = add_directional_features(df)
+    extra_features = list(DIRECTIONAL_FEATURES.keys())
     all_features = NUMERIC_FEATURES + extra_features + CATEGORICAL_FEATURES
 
     for col in CATEGORICAL_FEATURES:
