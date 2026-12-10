@@ -37,12 +37,14 @@ RISK_CONFIG = {
     "MAX_CLUSTER_POSITIONS": 2,       # Massimo 2 posizioni aperte contemporaneamente sullo stesso cluster di settore
     "CORRELATION_THRESHOLD": 0.65,    # Soglia correlazione elevata che attiva il ridimensionamento prudenziale (40% cut)
     "CLOSE_POSITIONS_AT_EOD": True,          # Chiudi tutte le posizioni speculative prima della fine della seduta per azzerare il rischio overnight (Flat overnight)
-    "EOD_CLOSE_TIME_EST": "15:50",           # Orario di chiusura forzata in orario di New York (15:50 EST / 21:50 CET, 10 min prima della chiusura)
-    "EOD_NO_NEW_POSITIONS_EST": "15:45",     # Nessuna nuova operazione aperta dopo le 15:45 EST (21:45 CET)
+    "EOD_CLOSE_MINUTES_BEFORE_CLOSE": 10,    # Sweep di fine giornata N minuti prima della chiusura REALE (calendario Alpaca: 15:50 nei giorni normali, 12:50 nelle sedute ridotte)
+    "EOD_NO_NEW_MINUTES_BEFORE_CLOSE": 15,   # Nessuna nuova operazione negli ultimi N minuti prima della chiusura reale (15:45 nei giorni normali)
     "PROFIT_REENTRY_COOLDOWN_MIN": 15,       # Minuti di attesa prima di rientrare sullo stesso titolo dopo uscita in profitto/break-even (anti-flicker)
     "CRYPTO_SIZE_MULTIPLIER": 0.70,          # Riduzione prudenziale del 30% sulla size dei titoli crypto-fintech (MSTR, COIN, HOOD) ad altissimo beta
     "ANTI_EXHAUSTION_ATR_LIMIT": 4.8,        # Limite max estensione da open (4.8x ATR, estendibile a 5.8x per breakout con RS >= +4.0%)
-    "MARKET_OPEN_CALM_BUFFER_MIN": 10,       # Minuti di attesa dall'apertura di Wall Street (9:30-9:40 EST / 15:30-15:40 CET) prima di aprire nuovi trade (filtro anti-whipsaw di campana)
+    "MARKET_OPEN_CALM_BUFFER_MIN": 10,       # Minuti di attesa dall'apertura reale di Wall Street (calendario Alpaca) prima di aprire nuovi trade (filtro anti-whipsaw di campana)
+    "SERVER_STOP_TIME_IN_FORCE": "gtc",      # Stop loss lato server su Alpaca: GTC, resta attivo anche se il bot si ferma
+    "BARS_CACHE_SECONDS": 180,               # Cache delle candele orarie per simbolo (le candele completate cambiano solo una volta l'ora)
     "ACCELERATED_TENAGLIA_R_MULT": 2.0,      # Moltiplicatore R di profitto oltre il quale scatta la Tenaglia Accelerata (stringe il trailing stop per blindare l'85% del picco)
     "TIMESTRAL_LOOKBACK_DAYS": 28,           # Lookback storico candele orarie (28 giorni = 1 mese di borsa per contesto strutturale)
     "MAX_SKEW_RATIO_LONG": 2.0,              # Massimo rapporto Downside/Upside (D/U <= 2.0) per autorizzare ingressi LONG
